@@ -1,0 +1,26 @@
+# The feedback route, as it stands inside the hewnos.com block of
+# server/Caddyfile. Reports are posted to https://hewnos.com/v1/reports
+# (decided 2026-12-10; the name feedback.hewnos.com was never set up).
+#
+# What it must guarantee:
+#   - no access log (the server's Caddyfile has no "log" line at all)
+#   - the sender's address and browser are not passed on
+#   - no redirects on the reports path, and nothing bigger than 64 KB
+
+    @feedback path /v1/reports /v1/health
+    handle @feedback {
+        request_body {
+            max_size 64KB
+        }
+        reverse_proxy 127.0.0.1:8787 {
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            header_up -Forwarded
+            header_up -User-Agent
+            header_up -Cookie
+            header_up -Referer
+            header_down -Server
+        }
+    }

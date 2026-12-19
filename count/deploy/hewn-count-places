@@ -1,0 +1,18 @@
+#!/bin/sh
+# Fetches this month's free city list from DB-IP (CC BY 4.0) and hands
+# it to the counting service. Run once a month by hewn-count-places.timer.
+# Keeps the old list if anything looks wrong.
+set -eu
+dir=/usr/local/share/hewn
+mkdir -p "$dir"
+new=$(mktemp -d "$dir/.new.XXXXXX")
+trap 'rm -rf "$new"' EXIT
+curl -fsS --max-time 900 -o "$new/p.mmdb.gz" "https://download.db-ip.com/free/dbip-city-lite-$(date -u +%Y-%m).mmdb.gz"
+gunzip "$new/p.mmdb.gz"
+# A real list is over 50 MB and ends with the format's own mark.
+[ "$(stat -c %s "$new/p.mmdb")" -gt 50000000 ]
+tail -c 200000 "$new/p.mmdb" | grep -aq 'DBIP-City-Lite'
+chmod 644 "$new/p.mmdb"
+# Put in place in one step, so the running service never sees half a file.
+mv "$new/p.mmdb" "$dir/places.mmdb"
+systemctl try-restart hewn-count

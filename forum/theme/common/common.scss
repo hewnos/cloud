@@ -1,0 +1,70 @@
+// Hewn's look for the forum: the site's shapes on Discourse's own layout.
+// Colors come from the two color palettes in about.json.
+
+:root {
+  --d-border-radius: 9px;
+  --d-border-radius-large: 14px;
+  --d-button-border-radius: 9px;
+  --d-input-border-radius: 9px;
+  --d-nav-pill-border-radius: 9px;
+  --d-tag-border-radius: 6px;
+  --d-max-width: 1180px;
+}
+
+h1, h2, h3, .title, .fancy-title, .category-name, .d-header .title a {
+  letter-spacing: -0.01em;
+}
+
+.d-header {
+  box-shadow: none;
+  border-bottom: 1px solid var(--primary-low);
+}
+
+.d-header #site-logo {
+  height: 2em;
+}
+
+.btn {
+  font-weight: 600;
+}
+
+.btn-primary {
+  background: var(--tertiary);
+}
+
+.topic-list .topic-list-item,
+.category-list tbody tr {
+  border-color: var(--primary-low);
+}
+
+.topic-list .main-link a.title {
+  font-weight: 600;
+}
+
+.badge-category__wrapper,
+.discourse-tag {
+  font-weight: 600;
+}
+
+.sidebar-wrapper {
+  border-right: 1px solid var(--primary-low);
+}
+
+.topic-body .cooked {
+  line-height: 1.6;
+}
+
+.topic-map,
+.user-card,
+.select-kit-body,
+.modal-container .d-modal__container,
+.menu-panel {
+  border-radius: var(--d-border-radius-large);
+}
+
+a:focus-visible,
+button:focus-visible,
+.btn:focus-visible {
+  outline: 3px solid var(--quaternary);
+  outline-offset: 2px;
+}

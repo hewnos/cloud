@@ -1,0 +1,8 @@
+{% set body_class = "page_with_header" %}
+{% extends "simple/base.html" %}
+{% block header %}
+  <a class="hewn-brand" href="{{ url_for('index') }}">
+    <img src="{{ url_for('static', filename='hewn/hewn-mark.svg') }}" alt="" width="32" height="32">
+    Hewn <span>Search</span>
+  </a>
+{% endblock %}

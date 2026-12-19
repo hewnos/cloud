@@ -1,0 +1,16 @@
+[package]
+name = "hewn-control-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Hewn Mission Control: the project's own page for reading feedback reports and watching its services. Sign-in by invitation."
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+serde_json = "1"
+tiny_http = "0.12"
+ureq = "2"
+
+[dev-dependencies]
+hewn-feedback-server = { path = "../feedback" }

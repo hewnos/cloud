@@ -1,0 +1,20 @@
+{
+  "name": "Hewn",
+  "about_url": "https://hewnos.com",
+  "license_url": "https://www.gnu.org/licenses/agpl-3.0.html",
+  "authors": "The Hewn project",
+  "theme_version": "1.0.0",
+  "assets": { "hewn-mark": "assets/hewn-mark.svg" },
+  "color_schemes": {
+    "Hewn Light": {
+      "primary": "0E182E", "secondary": "FFFFFF", "tertiary": "0B6FD6", "quaternary": "01A2FD",
+      "header_background": "FFFFFF", "header_primary": "0E182E", "highlight": "D9F0FF",
+      "danger": "B42318", "success": "0E7A4B", "love": "E5484D", "selected": "E6F4FF", "hover": "F3F6FB"
+    },
+    "Hewn Dark": {
+      "primary": "EEF2F8", "secondary": "0B101B", "tertiary": "4ABCFE", "quaternary": "01A2FD",
+      "header_background": "131A28", "header_primary": "EEF2F8", "highlight": "1C3A5A",
+      "danger": "FF9A8F", "success": "6FDDA6", "love": "FF7B80", "selected": "1A2A40", "hover": "1A2233"
+    }
+  }
+}

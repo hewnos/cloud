@@ -1,0 +1,12 @@
+# The forum, as its own block in server/Caddyfile. Discourse runs in Docker
+# and listens on this machine only. A forum needs to know a visitor's
+# address to stop spam, so unlike the other blocks this one passes it on.
+
+forum.hewnos.com {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        -Server
+    }
+    reverse_proxy 127.0.0.1:8880
+}

@@ -1,0 +1,8 @@
+.hewn-card h1, .hewn-card h2, .hewn-card h3 { font-family: Manrope, Inter, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #0E182E; line-height: 1.25; margin: 0 0 14px 0; }
+.hewn-card h2 { font-size: 22px; }
+.hewn-card p { margin: 0 0 14px 0; }
+.hewn-card a { color: #0A62C4; }
+.hewn-card code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; background-color: #F3F6FB !important; background: #F3F6FB !important; border: 1px solid #DDE2EA; border-radius: 6px; padding: 2px 5px; word-break: break-all; color: #0E182E !important; }
+.hewn-card blockquote { margin: 0 0 14px 0; padding: 10px 14px; border-left: 3px solid #01A2FD; background-color: #F3F6FB; border-radius: 0 8px 8px 0; }
+.hewn-card hr { border: 0; border-top: 1px solid #DDE2EA; margin: 18px 0; }
+.hewn-card a[href*="/u/activate-account/"], .hewn-card a[href*="/u/password-reset/"], .hewn-card a[href*="/session/email-login/"], .hewn-card a[href*="/u/confirm-new-email/"], .hewn-card a[href*="/u/confirm-old-email/"] { display: inline-block; background-color: #0B6FD6; color: #FFFFFF !important; padding: 12px 22px; border-radius: 9px; font-weight: 600; text-decoration: none; }

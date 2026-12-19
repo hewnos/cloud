@@ -1,0 +1,34 @@
+[Unit]
+Description=Hewn page view counting service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/hewn-count-server
+# The analytics service's address and the site's number there.
+EnvironmentFile=-/etc/hewn/count.env
+Environment=HEWN_COUNT_LISTEN=127.0.0.1:8790
+Environment=HEWN_COUNT_HOST=hewnos.com
+Environment=HEWN_COUNT_PLACES=/usr/local/share/hewn/places.mmdb
+DynamicUser=yes
+Restart=on-failure
+
+# It keeps nothing: no folder of its own, nothing written anywhere.
+RestrictAddressFamilies=AF_INET AF_INET6
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+MemoryMax=160M
+
+[Install]
+WantedBy=multi-user.target

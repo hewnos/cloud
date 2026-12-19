@@ -1,0 +1,11 @@
+[Unit]
+Description=Fetch the list of places for Hewn's page view counting, monthly
+
+[Timer]
+# The list for a month appears in its first days.
+OnCalendar=*-*-05 04:20:00 UTC
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

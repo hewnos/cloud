@@ -1,0 +1,32 @@
+[Unit]
+Description=Hewn contact form service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/hewn-contact-server
+# The Postal server, its key and the two mailboxes: root's own file, mode 600.
+EnvironmentFile=/etc/hewn/contact.env
+DynamicUser=yes
+Restart=on-failure
+
+# It keeps nothing, so it has no folder of its own. It must reach the
+# mail server, so the network stays open to it.
+RestrictAddressFamilies=AF_INET AF_INET6
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

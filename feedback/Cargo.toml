@@ -1,0 +1,13 @@
+[package]
+name = "hewn-feedback-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Receives reports from Hewn Feedback. No account, no cookies, no sender addresses."
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = "0.12"

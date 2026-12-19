@@ -1,0 +1,52 @@
+## Hewn forum (forum.hewnos.com). Runs behind the Caddy web server on this
+## machine, which holds the certificate; Discourse listens on this machine only.
+## After changing this file: cd /var/discourse && sudo ./launcher rebuild app
+
+templates:
+  - "templates/postgres.template.yml"
+  - "templates/redis.template.yml"
+  - "templates/web.template.yml"
+  - "templates/web.ratelimited.template.yml"
+
+expose:
+  - "127.0.0.1:8880:80"
+
+params:
+  db_default_text_search_config: "pg_catalog.english"
+  db_shared_buffers: "512MB"
+
+env:
+  LC_ALL: en_US.UTF-8
+  LANG: en_US.UTF-8
+  LANGUAGE: en_US.UTF-8
+  UNICORN_WORKERS: 4
+  DISCOURSE_HOSTNAME: forum.hewnos.com
+  DISCOURSE_DEVELOPER_EMAILS: "forum-setup@mail.hewnos.com"
+  ## Placeholders: the real values live only on the server. The mail server answers
+  ## on port 25 with a self-signed certificate, so mail is encrypted but not verified.
+  DISCOURSE_SMTP_ADDRESS: smtp.invalid
+  DISCOURSE_SMTP_PORT: 25
+  DISCOURSE_SMTP_USER_NAME: unset
+  DISCOURSE_SMTP_PASSWORD: "unset"
+  DISCOURSE_SMTP_ENABLE_START_TLS: "true"
+  DISCOURSE_SMTP_OPENSSL_VERIFY_MODE: "none"
+  DISCOURSE_NOTIFICATION_EMAIL: forum@mail.hewnos.com
+
+volumes:
+  - volume:
+      host: /var/discourse/shared/standalone
+      guest: /shared
+  - volume:
+      host: /var/discourse/shared/standalone/log/var-log
+      guest: /var/log
+
+hooks:
+  after_code:
+    - exec:
+        cd: $home/plugins
+        cmd:
+          - git clone https://github.com/discourse/docker_manager.git
+
+run:
+  - exec: echo "Beginning of custom commands"
+  - exec: echo "End of custom commands"

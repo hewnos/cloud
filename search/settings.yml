@@ -1,0 +1,75 @@
+# Hewn Search: SearXNG's own defaults, with Hewn's changes on top.
+# https://docs.searxng.org/admin/settings/
+use_default_settings: true
+
+general:
+  instance_name: "Hewn Search"
+  privacypolicy_url: "https://hewnos.com/privacy/#search"
+  contact_url: "https://hewnos.com/contact/"
+  donation_url: false
+  # No per-engine statistics page: nothing about searches is kept.
+  enable_metrics: false
+
+brand:
+  issue_url: "https://hewnos.com/contact/"
+  public_instances: ""
+  wiki_url: ""
+
+search:
+  safe_search: 1          # moderate; anyone can change it in Preferences
+  autocomplete: "duckduckgo"
+  autocomplete_min: 3
+  # Site icons beside results are fetched by our server and cached,
+  # never by the visitor's browser.
+  favicon_resolver: "duckduckgo"
+  default_lang: "auto"
+  formats:
+    - html
+
+server:
+  # The secret comes from SEARXNG_SECRET in the environment.
+  base_url: "https://search.hewnos.com/"
+  # Bot protection is at the front web server for now, like the other
+  # SearXNG on this host. SearXNG's own limiter needs that server to pass
+  # each visitor's address; without it every visitor looks like one.
+  limiter: false
+  public_instance: false
+  image_proxy: true       # result pictures come through our server, so other sites never see the visitor
+  method: "GET"           # back button and shared links work; queries are not logged
+  default_http_headers:
+    X-Content-Type-Options: nosniff
+    X-Robots-Tag: noindex, nofollow
+    Referrer-Policy: no-referrer
+    Permissions-Policy: "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
+
+ui:
+  default_theme: simple
+  theme_args:
+    simple_style: auto
+  center_alignment: true
+  query_in_title: false   # the query is not put in the tab title or window list
+  infinite_scroll: false
+  results_on_new_tab: false
+  search_on_category_select: true
+  url_formatting: pretty
+
+outgoing:
+  request_timeout: 2.5
+  max_request_timeout: 6.0
+  pool_connections: 100
+  pool_maxsize: 20
+  enable_http2: true
+
+# More than one web source, so results keep coming when one of them slows
+# down or blocks this server for a while.
+engines:
+  # With DuckDuckGo, Google (through its custom search) and Wikipedia,
+  # which SearXNG turns on by itself. Brave stays off: since December 2026
+  # it answers with its own redirect links, which SearXNG cannot unwrap,
+  # so its results showed no real address.
+  # Brave's image search is off too: its thumbnails refuse our picture
+  # relay, so those results showed blank tiles.
+  - name: brave.images
+    disabled: true
+  - name: bing
+    disabled: false

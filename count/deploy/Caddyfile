@@ -1,0 +1,11 @@
+# Inside the hewnos.com block of server/Caddyfile: each answered request
+# is told to the counting service on this machine, over UDP, so the
+# website never waits for it and nothing is written to a disk.
+# soft_start: the web server starts even when the counting service is away.
+
+    log {
+        output net udp/127.0.0.1:8790 {
+            soft_start
+        }
+        format json
+    }

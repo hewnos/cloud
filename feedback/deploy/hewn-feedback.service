@@ -1,0 +1,36 @@
+[Unit]
+Description=Hewn feedback receiving service
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/hewn-feedback-server
+# The team key for Mission Control, if there is one.
+EnvironmentFile=-/etc/hewn/feedback.env
+Environment=HEWN_FEEDBACK_LISTEN=127.0.0.1:8787
+Environment=HEWN_FEEDBACK_DIR=/var/lib/hewn-feedback
+DynamicUser=yes
+StateDirectory=hewn-feedback
+StateDirectoryMode=0700
+Restart=on-failure
+
+# It needs this machine's loopback and its own folder, nothing else.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[package]
+name = "hewn-count-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Counts page views of Hewn's website on the server and passes them to an analytics service. No script, no cookie, no visitor address kept or passed on."
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+maxminddb = { version = "0.24", features = ["mmap"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = "2"
+
+[dev-dependencies]
+tiny_http = "0.12"

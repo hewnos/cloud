@@ -1,0 +1,8 @@
+[Unit]
+Description=Fetch the list of places for Hewn's page view counting
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hewn-count-places

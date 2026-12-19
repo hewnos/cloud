@@ -1,0 +1,21 @@
+# Inside the hewnos.com block of server/Caddyfile, before file_server.
+# The form posts to the website's own address, so no other name is needed.
+# The sender's address and browser are not passed on, and nothing is logged.
+
+    @contact path /contact/send
+    handle @contact {
+        request_body {
+            max_size 16KB
+        }
+        reverse_proxy 127.0.0.1:8788 {
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Host
+            header_up -X-Forwarded-Proto
+            header_up -X-Real-IP
+            header_up -Forwarded
+            header_up -User-Agent
+            header_up -Cookie
+            header_up -Referer
+            header_down -Server
+        }
+    }

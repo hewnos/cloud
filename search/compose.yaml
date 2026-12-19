@@ -1,0 +1,43 @@
+# Hewn Search: SearXNG with Hewn's look and settings.
+# Set SEARXNG_SECRET in a .env file beside this one (a long random string).
+name: hewn-search
+
+services:
+  searxng:
+    # 2026.12.16+8394d4f5b; change only after looking at the templates in templates/ against the new version
+    mem_limit: 1g
+    image: docker.io/searxng/searxng@sha256:dd79ab04f65f3a68b5fcf5530b6fb51958b2e1e965c9e771318571e600fcd5f2
+    restart: unless-stopped
+    ports:
+      - "${HEWN_SEARCH_PORT:-8899}:8080"
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?set SEARXNG_SECRET}
+      SEARXNG_BASE_URL: ${HEWN_SEARCH_URL:-https://search.hewnos.com/}
+      # One process, so engines that slow down or block us are paused for
+      # every search at once; each search waiting on engines holds one thread.
+      GRANIAN_WORKERS: "1"
+      GRANIAN_BLOCKING_THREADS: "16"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+      - ./templates/base.html:/usr/local/searxng/searx/templates/simple/base.html:ro
+      - ./templates/page_with_header.html:/usr/local/searxng/searx/templates/simple/page_with_header.html:ro
+      - ./templates/index.html:/usr/local/searxng/searx/templates/simple/index.html:ro
+      - ./templates/categories.html:/usr/local/searxng/searx/templates/simple/categories.html:ro
+      - ./templates/search.html:/usr/local/searxng/searx/templates/simple/search.html:ro
+      - ./templates/opensearch.xml:/usr/local/searxng/searx/templates/simple/opensearch.xml:ro
+      - ./templates/searxng-wordmark.min.svg:/usr/local/searxng/searx/templates/simple/searxng-wordmark.min.svg:ro
+      - ./static/hewn:/usr/local/searxng/searx/static/themes/simple/hewn:ro
+      - ./static/img/favicon.svg:/usr/local/searxng/searx/static/themes/simple/img/favicon.svg:ro
+      - ./static/img/favicon.png:/usr/local/searxng/searx/static/themes/simple/img/favicon.png:ro
+      - ./static/img/192.png:/usr/local/searxng/searx/static/themes/simple/img/192.png:ro
+      - ./static/img/512.png:/usr/local/searxng/searx/static/themes/simple/img/512.png:ro
+      - cache:/var/cache/searxng
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # No logs: Hewn promises searches and addresses are not written down.
+    # To look into a problem, use "json-file" for a while and change it back.
+    logging:
+      driver: "none"
+
+volumes:
+  cache:

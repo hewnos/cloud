@@ -1,0 +1,15 @@
+{% extends "simple/base.html" %}
+{% from 'simple/icons.html' import icon_big %}
+{% block content %}
+<div class="index">
+  <h1 class="hewn-brand">
+    <img src="{{ url_for('static', filename='hewn/hewn-mark.svg') }}" alt="" width="52" height="52">
+    Hewn <span>Search</span>
+  </h1>
+  {% set front_page = true %}
+  {% include 'simple/search.html' %}
+  <a class="hewn-privacy" href="https://hewnos.com/privacy/#search">
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg>Private search, free of ads and tracking
+  </a>
+</div>
+{% endblock %}

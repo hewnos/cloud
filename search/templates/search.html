@@ -1,0 +1,44 @@
+<form id="search" method="{{ method }}" action="{{ url_for('search') }}" role="search">
+  <div id="search_header">
+    {% if not front_page %}
+    <a id="search_logo" href="{{ url_for('index') }}" aria-label="Hewn Search" title="{{ _('Display the front page') }}">
+      {% include 'simple/searxng-wordmark.min.svg' without context %}
+      <span>Hewn</span>
+    </a>
+    {% endif %}
+    <div id="search_view">
+      <div class="search_box">
+        <input id="q" name="q" type="text" aria-label="{{ _('search') }}" placeholder="{{ 'Search the web' if locale_rfc5646.startswith('en') else _('Search for...') }}" enterkeyhint="search" required autocomplete="off" autocapitalize="none" spellcheck="false" autocorrect="off" dir="auto" value="{{ q or '' }}">
+        <button id="clear_search" type="reset" aria-label="{{ _('clear') }}" class="hide_if_nojs">{{ icon_big('close') }}</button>
+        <button id="send_search" type="submit" {% if not front_page and search_on_category_select %}name="category_{{ selected_categories[0] }}"{% endif %} aria-label="{{ _('search') }}">{{ icon_big('search') }}</button>
+        <div class="autocomplete hide_if_nojs"><ul></ul></div>
+      </div>
+    </div>
+    {% set display_tooltip = true %}
+    {% include 'simple/categories.html' %}
+    {% if not front_page %}
+      <button id="hewn-filters-toggle" type="button" hidden aria-controls="hewn-filters" aria-expanded="false">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 7h5m5 0h8M3 17h9m5 0h4"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>
+        </svg>
+        {{ _('Filters') }}
+      </button>
+    {% endif %}
+  </div>
+  {% if front_page %}
+    <input type="hidden" name="language" value="{{ current_language }}">
+    <input type="hidden" name="time_range" value="{{ time_range }}">
+    <input type="hidden" name="safesearch" value="{{ safesearch }}">
+  {% else %}
+  <div class="search_filters" id="hewn-filters">
+    {% include 'simple/filters/languages.html' %}
+    {% include 'simple/filters/time_range.html' %}
+    {% include 'simple/filters/safesearch.html' %}
+  </div>
+  {% endif %}
+  <input type="hidden" name="theme" value="{{ theme }}">
+  {% if timeout_limit %}<input type="hidden" name="timeout_limit" value="{{ timeout_limit|e }}">{% endif %}
+</form>
+{% if not front_page %}
+<script type="module" src="{{ url_for('static', filename='hewn/results.js') }}"></script>
+{% endif %}

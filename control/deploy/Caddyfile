@@ -1,0 +1,19 @@
+# Mission Control, as its own block in server/Caddyfile.
+# No access log. The page sets its own Content-Security-Policy.
+
+control.hewnos.com {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        -Server
+    }
+    request_body {
+        max_size 16KB
+    }
+    reverse_proxy 127.0.0.1:8789 {
+        header_up -X-Forwarded-For
+        header_up -X-Real-IP
+        header_up -Forwarded
+        header_down -Server
+    }
+}

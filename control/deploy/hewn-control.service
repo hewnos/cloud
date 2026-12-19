@@ -1,0 +1,36 @@
+[Unit]
+Description=Hewn Mission Control
+After=network-online.target hewn-feedback.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/hewn-control-server
+# The secrets (GitHub client secret, the feedback team key) and the owner's account.
+EnvironmentFile=/etc/hewn/control.env
+Environment=HEWN_CONTROL_LISTEN=127.0.0.1:8789
+Environment=HEWN_CONTROL_DIR=/var/lib/hewn-control
+DynamicUser=yes
+StateDirectory=hewn-control
+StateDirectoryMode=0700
+Restart=on-failure
+
+# It talks to GitHub and to the services it watches, so the network stays open;
+# everything else is closed.
+RestrictAddressFamilies=AF_INET AF_INET6
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
