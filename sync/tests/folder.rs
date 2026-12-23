@@ -3020,3 +3020,28 @@ fn r4_an_older_copy_from_before_a_file_was_sent() {
     assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
     assert_eq!(data.lock().unwrap().items.len(), 10);
 }
+
+/// An older version of the library writes the state without what it does not know.
+#[test]
+fn a_state_without_the_newer_fields() {
+    let (data, a, _) = start(8);
+    a.sync();
+    data.lock().unwrap().delete("e1.ics");
+    a.sync();
+    data.lock().unwrap().swallows_with_tag = true;
+    a.write("e0.ics", &event("e0", "edited"));
+    a.sync();
+    data.lock().unwrap().swallows_with_tag = false;
+    let base = a.base.join("state/calendar.json.removed");
+    let group = fs::read_dir(&base).unwrap().next().unwrap().unwrap().path();
+    fs::rename(group, base.join("1641038400-aa")).unwrap();
+    a.change_state(|state| {
+        state.as_object_mut().unwrap().remove("clock").unwrap();
+        state["items"]["e0.ics"].as_object_mut().unwrap().remove("before").unwrap();
+    });
+    a.sync();
+    a.sync();
+    // The edit is taken back as an ordinary change, and kept.
+    assert_eq!(a.removed().len(), 1);
+    assert!(everywhere(&a, &data).contains(&event("e0", "edited")));
+}
