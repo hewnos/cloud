@@ -362,8 +362,14 @@ fn a_folder_of_files_on_nextcloud() {
     let now = all("a");
     assert!(now["empty"].as_deref() == Some(b"now a file") && now.contains_key("Case/now a folder") && !now.contains_key(".config"), "{:?}", now.keys());
 
-    // Renamed here: moved there, or removed and sent again; the same in the end.
+    // Renamed here: moved there and on the other computer, with no contents
+    // sent.
     fs::rename(folder("a").join("Fotos"), folder("a").join("Bilder")).unwrap();
+    let moved = vec![("Fotos".to_owned(), "Bilder".to_owned())];
+    let report = sync("a");
+    assert_eq!((report.moved.clone(), report.sent.len()), (moved.clone(), 0));
+    let report = sync("b");
+    assert_eq!((report.moved.clone(), report.received.len()), (moved, 0));
     settled("a folder renamed");
     assert_eq!(all("b")["Bilder/Träume & 100% #1?.jpg"].as_deref(), Some(&big[..]));
 

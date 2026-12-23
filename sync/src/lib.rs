@@ -14,6 +14,7 @@ mod filesync;
 mod folder;
 mod http;
 mod login;
+mod moves;
 mod plan;
 mod shape;
 mod storage;

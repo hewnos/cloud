@@ -25,12 +25,15 @@ use crate::error::{Error, Result, Side};
 use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, parent, rename_new, seconds, sync_folder_entry, write_mark};
 use crate::folder::{Answer, Conflict, KEEP_REMOVED, LastError, Problem, ProblemReason, Question, Report, Status, StoredProblem, about_one_item, clock_after, collection_id, lock, new_id, remove_own, server_problem, unusual, within};
 use crate::http::Cancel;
+use crate::moves::{Move, moves};
 use crate::plan::{Act, Plan, Step, There, Trouble, plan};
 use crate::storage::{Entry, EntryType, Only};
 use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, look_around, passing, usable_here};
 
 /// How often a run starts over by itself.
 const ROUNDS: usize = 5;
+/// Rounds in which things are only moved do not count, up to so many.
+const MOVE_ROUNDS: usize = 20;
 /// The state is saved after this many changes, and so many files that came
 /// are made safe on the disk together, or so many bytes.
 const TOGETHER: usize = 50;
@@ -64,7 +67,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), raced: Vec::new(), no_room: false };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), raced: Vec::new(), no_room: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
@@ -202,6 +205,8 @@ struct Run<'a> {
     raced: Vec<String>,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
+    /// What could not be moved in this run. It is removed and sent.
+    immovable: HashSet<u64>,
 }
 
 impl Run<'_> {
@@ -209,12 +214,23 @@ impl Run<'_> {
         self.attach(answer)?;
         self.note(answer);
         let mut whole = !within(self.tree.note("whole_list").as_u64().unwrap_or(0), WHOLE_LIST);
-        for _ in 0..ROUNDS {
+        let (mut rounds, mut move_rounds) = (0, 0);
+        while rounds < ROUNDS {
             self.report.problems.clear();
             self.undone.clear();
             self.raced.clear();
             let here = look_around(&path_of(&self.top), &self.tree, self.client.options().max_items, &self.client.options().cancel)?;
             let there = self.list(whole)?;
+            self.adopt(&here, &there);
+            if move_rounds < MOVE_ROUNDS {
+                move_rounds += 1;
+                if self.make_moves(&here, &there)? {
+                    self.tags.clear();
+                    self.save()?;
+                    continue;
+                }
+            }
+            rounds += 1;
             let mut plan = plan(&self.tree, &here, &there, &self.numbers("restore"));
             // "Put them back" is for all that are missing by now.
             if let Answer::Restore { side } = answer {
@@ -225,7 +241,6 @@ impl Run<'_> {
                 }
             }
             self.question(&plan)?;
-            self.adopt_stamps(&here);
             for (path, trouble) in &plan.troubles {
                 self.fail(path, trouble_reason(*trouble));
             }
@@ -336,7 +351,7 @@ impl Run<'_> {
                     let node = self.number(&inner).and_then(|n| self.tree.get(n));
                     // Only Nextcloud and its like, which number their files,
                     // give a folder a new tag for a change deep inside it.
-                    let same = !whole && entry.id.is_some() && matches!(node, Some(Node { what: What::Folder { done: Some(done) }, .. }) if entry.etag.as_ref() == Some(done));
+                    let same = !whole && entry.id.is_some() && matches!(node, Some(Node { what: What::Folder { done: Some(done), .. }, .. }) if entry.etag.as_ref() == Some(done));
                     if inner.split('/').count() > MAX_DEPTH {
                         there.failed.insert(inner);
                     } else if !same {
@@ -430,20 +445,152 @@ impl Run<'_> {
         }
     }
 
-    /// Files that were read and are as known need not be read again.
-    fn adopt_stamps(&mut self, here: &Here) {
+    /// Learns what a look at both sides shows by the way: files that were
+    /// read and are as known need not be read again, and numbers show later
+    /// what was moved.
+    fn adopt(&mut self, here: &Here, there: &There) {
         for (path, found) in here {
-            let Found::File { hash, stamp: Some(stamp) } = found else { continue };
-            let Some(number) = self.number(path) else { continue };
-            let Some(node) = self.tree.get(number) else { continue };
-            if let What::File { hash: known, stamp: old, etag, seen } = &node.what
-                && known == hash
-                && *old != Some(*stamp)
-            {
-                let what = What::File { hash: *hash, stamp: Some(*stamp), etag: etag.clone(), seen: *seen };
-                let node = Node { what, ..node.clone() };
-                self.tree.set(number, node);
+            let Some((number, node)) = self.number(path).and_then(|n| Some((n, self.tree.get(n)?.clone()))) else { continue };
+            let what = match (node.what, found) {
+                (What::File { hash, etag, seen, stamp }, Found::File { hash: now, stamp: new }) if hash == *now => What::File { hash, etag, seen, stamp: new.or(stamp) },
+                (What::Folder { done, .. }, Found::Folder { inode }) => What::Folder { done, inode: Some(*inode) },
+                _ => continue,
+            };
+            self.tree.set(number, Node { what, ..node });
+        }
+        for (folder, entries) in &there.listed {
+            let Some(folder) = self.number(folder) else { continue };
+            for (name, entry) in entries.iter().filter(|(_, entry)| entry.id.is_some()) {
+                let Some((number, node)) = self.tree.find(folder, name).and_then(|n| Some((n, self.tree.get(n)?.clone()))) else { continue };
+                let same_type = (entry.entry_type == EntryType::Folder) == matches!(node.what, What::Folder { .. });
+                if node.id.is_none() && same_type {
+                    self.tree.set(number, Node { id: entry.id.clone(), ..node });
+                }
             }
+        }
+    }
+
+    /// Moves here what was moved there, and the other way round. Whether
+    /// anything was done.
+    fn make_moves(&mut self, here: &Here, there: &There) -> Result<bool> {
+        let mut any = false;
+        // Folders made on the way, which neither look showed.
+        let mut made = HashSet::new();
+        for step in moves(&self.tree, here, there, &self.immovable) {
+            self.client.options().cancel.check()?;
+            let (folder, _) = split(&step.to);
+            let around = match step.side {
+                Some(Side::ThisComputer) => self.folders_here(folder, here, there, &mut made)?,
+                Some(Side::Server) => self.folders_there(folder, here, there, &mut made)?,
+                None => self.number(folder).is_some(),
+            };
+            let done = around
+                && match step.side {
+                    Some(Side::ThisComputer) => self.move_here(&step)?,
+                    Some(Side::Server) => self.move_there(&step)?,
+                    None => true,
+                };
+            let parent = self.number(folder);
+            let (Some(parent), Some(node), true) = (parent, self.tree.get(step.number).cloned(), done) else {
+                self.immovable.insert(step.number);
+                continue;
+            };
+            self.count_on()?;
+            self.tree.set(step.number, Node { parent, name: split(&step.to).1.to_owned(), ..node });
+            if step.side.is_some() {
+                self.report.moved.push((step.from, step.to));
+            }
+            any = true;
+            self.one_done()?;
+        }
+        Ok(any)
+    }
+
+    /// Makes the folders something is to be moved into, if the other side
+    /// has them.
+    fn folders_here(&mut self, path: &str, here: &Here, there: &There, made: &mut HashSet<String>) -> Result<bool> {
+        let mut at = String::new();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            let entry = there.listed.get(&at).and_then(|entries| entries.get(name)).filter(|e| e.entry_type == EntryType::Folder && !e.encrypted);
+            at = join(&at, name);
+            if made.contains(&at) {
+                continue;
+            }
+            let is_known = self.number(&at).is_some();
+            match here.get(&at) {
+                Some(Found::Folder { .. }) if is_known => continue,
+                Some(Found::Folder { .. }) if entry.is_some() => self.know_folder(&step(Act::Learn, &at, entry)),
+                None if entry.is_some() && !is_known => self.make_here(&step(Act::MakeHere, &at, entry))?,
+                _ => {}
+            }
+            if self.number(&at).is_none() || is_known && !here.contains_key(&at) {
+                return Ok(false);
+            }
+            made.insert(at.clone());
+        }
+        Ok(true)
+    }
+
+    fn folders_there(&mut self, path: &str, here: &Here, there: &There, made: &mut HashSet<String>) -> Result<bool> {
+        let mut at = String::new();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            let entries = there.listed.get(&at);
+            let entry = entries.and_then(|entries| entries.get(name));
+            at = join(&at, name);
+            if made.contains(&at) {
+                continue;
+            }
+            let is_known = self.number(&at).is_some();
+            // Known, and there as far as the server was asked.
+            if is_known && (entries.is_none() || entry.is_some_and(|e| e.entry_type == EntryType::Folder)) {
+                continue;
+            }
+            match (here.get(&at), entry) {
+                (Some(Found::Folder { .. }), Some(e)) if !is_known && e.entry_type == EntryType::Folder => self.know_folder(&step(Act::Learn, &at, entry)),
+                (Some(Found::Folder { .. }), None) if !is_known => self.make_there(&step(Act::MakeThere, &at, None))?,
+                _ => return Ok(false),
+            }
+            if self.number(&at).is_none() {
+                return Ok(false);
+            }
+            made.insert(at.clone());
+        }
+        Ok(true)
+    }
+
+    fn move_here(&mut self, step: &Move) -> Result<bool> {
+        self.count_on()?;
+        // Open folders would go on under their old names.
+        self.forget_room(&step.from)?;
+        let ((from, old), (to, new)) = (split(&step.from), split(&step.to));
+        let old = match self.room(from) {
+            Ok(room) => room.place.folder.join(old),
+            Err(_) => return Ok(false),
+        };
+        let moved = self.room(to).and_then(|room| {
+            rename_new(&old, &room.place.folder.join(new))?;
+            room.place.has_changed();
+            Ok(())
+        });
+        if moved.is_ok() {
+            self.rooms[from].place.has_changed();
+        }
+        Ok(moved.is_ok())
+    }
+
+    fn move_there(&mut self, step: &Move) -> Result<bool> {
+        let ((from, old), (to, new)) = (split(&step.from), split(&step.to));
+        let Some(node) = self.tree.get(step.number) else { return Ok(false) };
+        let (entry_type, etag) = match &node.what {
+            What::Folder { .. } => (EntryType::Folder, None),
+            What::File { etag, .. } if etag.is_empty() => return Ok(false),
+            What::File { etag, .. } => (EntryType::File { size: None }, Some(etag.clone())),
+        };
+        let entry = Entry { name: old.to_owned(), entry_type, etag, id: None, modified: None, can_write: true, can_remove: true, can_move: true, encrypted: false };
+        match self.client.move_entry(&self.client.below(&self.remote, from)?, &entry, &self.client.below(&self.remote, to)?, new) {
+            Ok(()) => Ok(true),
+            Err(e) if e == Error::ChangedOnServer || e == Error::ServerFull || about_one_item(&e) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -600,13 +747,14 @@ impl Run<'_> {
     }
 
     fn know_folder(&mut self, step: &Step) {
-        self.set(&step.path, step.node, step.entry.as_ref().and_then(|e| e.id.clone()), What::Folder { done: None });
+        self.set(&step.path, step.node, step.entry.as_ref().and_then(|e| e.id.clone()), What::Folder { done: None, inode: None });
     }
 
     fn done(&mut self, path: &str, tag: Option<String>) {
         let Some(node) = self.number(path).and_then(|n| self.tree.get(n)).filter(|n| matches!(n.what, What::Folder { .. })) else { return };
+        let What::Folder { inode, .. } = node.what else { return };
         let id = node.id.clone();
-        self.set(path, self.number(path), id, What::Folder { done: tag });
+        self.set(path, self.number(path), id, What::Folder { done: tag, inode });
     }
 
     fn seen(&mut self, step: &Step) {
@@ -792,7 +940,7 @@ impl Run<'_> {
     fn remove_here(&mut self, step: &Step, number: u64) -> Result<()> {
         self.count_on()?;
         let (folder, name) = split(&step.path);
-        let What::File { hash, .. } = self.tree.get(number).map_or(What::Folder { done: None }, |n| n.what.clone()) else {
+        let What::File { hash, .. } = self.tree.get(number).map_or(What::Folder { done: None, inode: None }, |n| n.what.clone()) else {
             self.forget_room(&step.path)?;
             let removed = self.room(folder).and_then(|room| Ok(unlinkat(&room.folder, name, AtFlags::REMOVEDIR)?));
             match removed {
@@ -884,6 +1032,10 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
+
+fn step(act: Act, path: &str, entry: Option<&Entry>) -> Step {
+    Step { act, path: path.to_owned(), node: None, entry: entry.cloned() }
 }
 
 /// All that would be removed on a side, folders too.

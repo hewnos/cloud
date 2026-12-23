@@ -27,6 +27,8 @@ type Hook = Box<dyn FnOnce(&mut Data) + Send>;
 struct Data {
     /// By path; the top is "".
     things: BTreeMap<String, Thing>,
+    /// Numbers that stay when something is moved.
+    ids: BTreeMap<String, u64>,
     count: u64,
     /// Method and path of each request.
     log: Vec<String>,
@@ -64,13 +66,35 @@ impl Data {
         }
     }
 
+    fn number(&mut self, path: &str) {
+        self.count += 1;
+        self.ids.entry(path.to_owned()).or_insert(self.count);
+    }
+
+    fn shift(&mut self, from: &str, to: &str) {
+        fn renamed<T>(all: &mut BTreeMap<String, T>, from: &str, to: &str) {
+            let inner = format!("{from}/");
+            let paths: Vec<String> = all.keys().filter(|p| *p == from || p.starts_with(&inner)).cloned().collect();
+            for path in paths {
+                let thing = all.remove(&path).unwrap();
+                all.insert(path.replacen(from, to, 1), thing);
+            }
+        }
+        renamed(&mut self.things, from, to);
+        renamed(&mut self.ids, from, to);
+        self.touch(from);
+        self.touch(to);
+    }
+
     fn put(&mut self, path: &str, contents: &[u8]) {
+        self.number(path);
         self.count += 1;
         self.things.insert(path.into(), Thing::File(self.count, contents.into()));
         self.touch(path);
     }
 
     fn folder(&mut self, path: &str) {
+        self.number(path);
         self.count += 1;
         self.things.insert(path.into(), Thing::Folder(self.count));
         self.touch(path);
@@ -79,6 +103,7 @@ impl Data {
     fn remove(&mut self, path: &str) {
         let inner = format!("{path}/");
         self.things.retain(|p, _| p != path && !p.starts_with(&inner));
+        self.ids.retain(|p, _| p != path && !p.starts_with(&inner));
         self.touch(path);
     }
 
@@ -158,7 +183,7 @@ fn one(stream: TcpStream, data: &mut Data) {
                     Thing::File(n, contents) => format!("<d:response><d:href>/files/{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"{n}\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", encode(p), contents.len()),
                     Thing::Folder(n) => format!("<d:response><d:href>/files/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>\"{n}\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", encode(p)),
                 };
-                let number = |p: &str| if data.plain { String::new() } else { format!("<o:fileid xmlns:o=\"http://owncloud.org/ns\">{}</o:fileid>", p.len()) };
+                let number = |p: &str| if data.plain { String::new() } else { format!("<o:fileid xmlns:o=\"http://owncloud.org/ns\">{}</o:fileid>", data.ids[p]) };
                 let inside: String = data.things.iter().filter(|(p, _)| **p == path || !p.is_empty() && split(p).0 == path).map(|(p, t)| entry(p, t).replace("</d:prop>", &format!("{}</d:prop>", number(p)))).collect();
                 (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}</d:multistatus>"#, inside.replace("/files//", "/files/")).into_bytes())
             }
@@ -183,6 +208,20 @@ fn one(stream: TcpStream, data: &mut Data) {
         "MKCOL" => {
             data.folder(&path);
             nothing(201)
+        }
+        "MOVE" => {
+            let to = header("destination").unwrap();
+            let to = decode(to.split_once("/files/").unwrap().1).trim_end_matches('/').to_owned();
+            if !data.things.contains_key(&path) {
+                nothing(404)
+            } else if data.things.contains_key(&to) {
+                nothing(412)
+            } else if !matches!(data.things.get(split(&to).0), Some(Thing::Folder(_))) {
+                nothing(409)
+            } else {
+                data.shift(&path, &to);
+                nothing(201)
+            }
         }
         "DELETE" if !data.things.contains_key(&path) => nothing(404),
         "DELETE" => {
@@ -774,7 +813,7 @@ fn two_computers_at_random() {
                     data.lock().unwrap().requests_left = None;
                 }
             }
-            let everything: BTreeSet<String> = [&a, &b].iter().flat_map(|c| c.all().into_values().flatten().map(|t| String::from_utf8(t).unwrap()).chain(["conflicts", "removed", "replaced"].iter().flat_map(|k| c.kept(k).into_values())).collect::<Vec<_>>()).chain(data.lock().unwrap().all().into_values().flatten().map(|t| String::from_utf8(t).unwrap())).collect();
+            let everything: BTreeSet<String> = [&a, &b].iter().flat_map(|c| c.all().into_values().flatten().map(|t| String::from_utf8(t).unwrap()).chain(["conflicts", "removed", "replaced"].iter().flat_map(|k| walk(&c.base.join(format!("state/files.{k}"))).into_values().flatten().map(|t| String::from_utf8(t).unwrap()))).collect::<Vec<_>>()).chain(data.lock().unwrap().all().into_values().flatten().map(|t| String::from_utf8(t).unwrap())).collect();
             let lost: Vec<&String> = live.iter().filter(|t| !everything.contains(*t)).collect();
             assert!(lost.is_empty(), "seed {seed}: lost {lost:?}\n{}", log.join("\n"));
         }
@@ -816,7 +855,7 @@ fn child() {
 
 /// Something of everything a sync can have to do.
 fn prepare() -> (Shared, Computer) {
-    let (data, a) = start(&["a/get", "a/send", "a/both", "a/gone here", "a/gone there", "b/c/gone there", "d/gone here", "file", "e/x", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
+    let (data, a) = start(&["a/get", "a/send", "a/both", "a/gone here", "a/gone there", "b/c/gone there", "d/gone here", "file", "e/x", "s/move", "t/x", "t/y", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
     a.sync();
     {
         let mut data = data.lock().unwrap();
@@ -828,7 +867,10 @@ fn prepare() -> (Shared, Computer) {
         data.put("n/new", b"new theirs");
         data.remove("e");
         data.put("e", b"file theirs");
+        data.shift("t", "n/u");
     }
+    fs::rename(a.file("s/move"), a.file("s/moved")).unwrap();
+    fs::rename(a.file("s"), a.file("v")).unwrap();
     a.write("a/send", "send mine");
     a.write("a/both", "both mine");
     fs::remove_file(a.file("a/gone here")).unwrap();
@@ -852,10 +894,10 @@ fn check(data: &Shared, a: &Computer, at: &str, bad: &mut Vec<String>) {
     must(a.all() == there, "the sides differ");
     must(a.hidden().is_empty(), "something hidden is left");
     let text = |path: &str| there.get(path).and_then(|t| t.clone()).map(|t| String::from_utf8(t).unwrap()).unwrap_or_default();
-    for (path, contents) in [("a/get", "get theirs"), ("a/send", "send mine"), ("a/both", "both theirs"), ("n/new", "new theirs"), ("m/new", "new mine"), ("file/in", "in a folder mine"), ("e", "file theirs"), ("e-2/x", "aside mine")] {
+    for (path, contents) in [("a/get", "get theirs"), ("a/send", "send mine"), ("a/both", "both theirs"), ("n/new", "new theirs"), ("m/new", "new mine"), ("file/in", "in a folder mine"), ("e", "file theirs"), ("e-2/x", "aside mine"), ("v/moved", "first s/move"), ("n/u/x", "first t/x")] {
         must(text(path) == contents, path);
     }
-    must(there.len() == 22, &format!("{} things there: {:?}", there.len(), there.keys()));
+    must(there.len() == 27, &format!("{} things there: {:?}", there.len(), there.keys()));
     let copies = a.kept("conflicts");
     must(copies.len() == 1 && copies.get("a/both").is_some_and(|c| c == "both mine"), &format!("the copies: {copies:?}"));
     let removed = a.kept("removed");
@@ -1060,4 +1102,146 @@ fn a_plain_server() {
     data.lock().unwrap().put("a/b/c/1", b"theirs");
     assert_eq!(a.sync().received, ["a/b/c/1"]);
     quiet(&data, &a);
+}
+
+/// Nothing is sent, received or removed: it is moved.
+fn only_moved(data: &Shared, a: &Computer, moved: &[(&str, &str)]) {
+    data.lock().unwrap().log.clear();
+    let report = a.sync();
+    let mut now = report.moved.clone();
+    now.sort();
+    let mut must: Vec<(String, String)> = moved.iter().map(|(from, to)| ((*from).to_owned(), (*to).to_owned())).collect();
+    must.sort();
+    assert_eq!(now, must);
+    assert_eq!(Report { moved: Vec::new(), ..report }, Report::default());
+    let log = std::mem::take(&mut data.lock().unwrap().log);
+    assert!(!log.iter().any(|l| ["GET", "PUT", "DELETE"].iter().any(|m| l.starts_with(m))), "{log:?}");
+    quiet(data, a);
+}
+
+#[test]
+fn moved_on_the_server() {
+    let (data, a) = start(&["a/1", "a/b/2", "a/b/3", "c/4", "5"]);
+    a.sync();
+    let shift = |from: &str, to: &str| data.lock().unwrap().shift(from, to);
+    shift("a/1", "a/one");
+    only_moved(&data, &a, &[("a/1", "a/one")]);
+    shift("a", "z");
+    only_moved(&data, &a, &[("a", "z")]);
+    data.lock().unwrap().folder("new");
+    data.lock().unwrap().folder("new/deep");
+    shift("z/b", "new/deep/b");
+    shift("5", "new/5");
+    only_moved(&data, &a, &[("z/b", "new/deep/b"), ("5", "new/5")]);
+    // A folder and something in it, one after the other.
+    shift("new", "old");
+    shift("old/deep/b/2", "2");
+    only_moved(&data, &a, &[("new", "old"), ("old/deep/b/2", "2")]);
+    // What is open here and not synced moves along.
+    a.write("old/deep/film.part", "half");
+    shift("old/deep", "deep");
+    assert_eq!(a.sync().moved, [("old/deep".to_owned(), "deep".to_owned())]);
+    assert_eq!(a.read("deep/film.part"), "half");
+}
+
+#[test]
+fn moved_here() {
+    let (data, a) = start(&["a/1", "a/b/2", "a/b/3", "c/4", "5"]);
+    a.sync();
+    a.sync();
+    let shift = |from: &str, to: &str| fs::rename(a.file(from), a.file(to)).unwrap();
+    shift("a/1", "a/one");
+    only_moved(&data, &a, &[("a/1", "a/one")]);
+    shift("a", "z");
+    only_moved(&data, &a, &[("a", "z")]);
+    fs::create_dir_all(a.file("new/deep")).unwrap();
+    shift("z/b", "new/deep/b");
+    shift("5", "new/5");
+    only_moved(&data, &a, &[("z/b", "new/deep/b"), ("5", "new/5")]);
+    shift("new", "old");
+    shift("old/deep/b/2", "2");
+    only_moved(&data, &a, &[("new", "old"), ("old/deep/b/2", "2")]);
+}
+
+/// Moved and changed at once, on one side or on both.
+#[test]
+fn moved_and_changed() {
+    let (data, a) = start(&["a/1", "a/2", "a/3", "b/4", "c/5", "c/6", "7", "8", "9"]);
+    a.sync();
+    a.sync();
+    // Moved here, edited there, and the other way round.
+    fs::rename(a.file("a"), a.file("x")).unwrap();
+    data.lock().unwrap().put("a/1", b"theirs");
+    data.lock().unwrap().shift("b", "y");
+    a.write("b/4", "mine");
+    // To the same place on both sides, and to two places.
+    fs::rename(a.file("7"), a.file("seven")).unwrap();
+    data.lock().unwrap().shift("7", "seven");
+    fs::rename(a.file("8"), a.file("eight here")).unwrap();
+    data.lock().unwrap().shift("8", "eight there");
+    // Moved there, removed here.
+    data.lock().unwrap().shift("c/5", "c/five");
+    fs::remove_file(a.file("c/5")).unwrap();
+    // Moved here, removed there.
+    fs::rename(a.file("c/6"), a.file("c/six")).unwrap();
+    data.lock().unwrap().remove("c/6");
+    let report = a.sync();
+    assert_eq!((report.conflicts.len(), report.problems.len()), (0, 0));
+    quiet(&data, &a);
+    let paths: Vec<String> = a.all().into_keys().collect();
+    assert_eq!(paths, ["9", "c", "c/five", "c/six", "eight there", "seven", "x", "x/1", "x/2", "x/3", "y", "y/4"]);
+    assert_eq!((a.read("x/1"), a.read("y/4")), ("theirs".into(), "mine".into()));
+}
+
+/// Two exchange their names: nothing is lost, whether it is seen as a move
+/// or not.
+#[test]
+fn exchanged_names() {
+    for here in [true, false] {
+        let (data, a) = start(&["a", "b", "c/1", "d/2", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+        a.sync();
+        a.sync();
+        let names = [("a", "t"), ("b", "a"), ("t", "b"), ("c", "t"), ("d", "c"), ("t", "d")];
+        for (from, to) in names {
+            if here { fs::rename(a.file(from), a.file(to)).unwrap() } else { data.lock().unwrap().shift(from, to) }
+        }
+        a.sync();
+        quiet(&data, &a);
+        assert_eq!((a.read("a"), a.read("b"), a.read("c/2"), a.read("d/1")), ("first b".into(), "first a".into(), "first d/2".into(), "first c/1".into()));
+    }
+}
+
+/// A new folder that has the number of one just removed is another folder.
+#[test]
+fn a_number_used_again() {
+    let (data, a) = start(&["old/1", "old/2", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
+    a.sync();
+    a.sync();
+    fs::remove_dir_all(a.file("old")).unwrap();
+    // Most disks give the same number at once.
+    for i in 0..20 {
+        a.write(&format!("new{i}/x"), "x");
+    }
+    let report = a.sync();
+    assert_eq!((report.moved.len(), report.removed_there.len(), report.sent.len()), (0, 2, 20));
+    quiet(&data, &a);
+}
+
+/// The server does not move, or somebody is quicker.
+#[test]
+fn a_move_that_does_not_work() {
+    let (data, a) = start(&["a", "b", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
+    a.sync();
+    a.sync();
+    fs::rename(a.file("a"), a.file("z")).unwrap();
+    data.lock().unwrap().refuses = Some(("MOVE".into(), 403));
+    let report = a.sync();
+    assert_eq!((report.moved.len(), report.sent, report.removed_there, report.problems.len()), (0, vec!["z".to_owned()], vec!["a".to_owned()], 0));
+    data.lock().unwrap().refuses = None;
+    quiet(&data, &a);
+    fs::rename(a.file("b"), a.file("y")).unwrap();
+    data.lock().unwrap().hook = Some(("MOVE b".into(), Box::new(|d| d.put("b", b"quicker"))));
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!((a.read("b"), a.read("y")), ("quicker".into(), "first b".into()));
 }

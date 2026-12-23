@@ -70,6 +70,8 @@ pub(crate) enum What {
         /// The server's tag of the folder when all below it was dealt with.
         /// With the same tag nothing below it changed there.
         done: Option<String>,
+        /// Its number on this disk.
+        inode: Option<u64>,
     },
     File {
         hash: Hash,
@@ -328,8 +330,11 @@ fn show_node(number: u64, node: &Node) -> Value {
         line["id"] = id.as_str().into();
     }
     match &node.what {
-        What::Folder { done } => {
+        What::Folder { done, inode } => {
             line["folder"] = true.into();
+            if let Some(inode) = inode {
+                line["inode"] = (*inode).into();
+            }
             if let Some(done) = done {
                 line["done"] = done.as_str().into();
             }
@@ -352,7 +357,7 @@ fn read_node(line: &Value) -> Option<Node> {
     let text = |v: &Value| v.as_str().map(str::to_owned);
     let name = text(&line["name"]).filter(|n| usable_here(n))?;
     let what = if line["folder"] == true {
-        What::Folder { done: text(&line["done"]) }
+        What::Folder { done: text(&line["done"]), inode: line["inode"].as_u64() }
     } else {
         let stamp = line["stamp"].as_array().and_then(|s| Some(Stamp { size: s.first()?.as_u64()?, modified: s.get(1)?.as_str()?.parse().ok()?, changed: s.get(2)?.as_str()?.parse().ok()?, inode: s.get(3)?.as_u64()? }));
         What::File { hash: Fingerprint::parse(line["sha256"].as_str()?)?.0, stamp, etag: text(&line["etag"])?, seen: line["seen"] != false }
@@ -545,7 +550,7 @@ mod tests {
     }
 
     fn folder(parent: u64, name: &str) -> Node {
-        Node { parent, name: name.into(), id: Some("7".into()), what: What::Folder { done: Some("\"t\"".into()) } }
+        Node { parent, name: name.into(), id: Some("7".into()), what: What::Folder { done: Some("\"t\"".into()), inode: Some(u64::MAX) } }
     }
 
     fn file(parent: u64, name: &str) -> Node {
@@ -690,7 +695,7 @@ mod tests {
                 parent = tree.find(parent, name).unwrap();
             }
             let what = match found {
-                Found::Folder { .. } => What::Folder { done: None },
+                Found::Folder { .. } => What::Folder { done: None, inode: None },
                 Found::File { hash, stamp } => What::File { hash: *hash, stamp: *stamp, etag: String::new(), seen: true },
                 Found::Blocked(_) => continue,
             };

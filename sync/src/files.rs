@@ -348,6 +348,11 @@ impl Place {
         }
     }
 
+    /// Something was renamed in the folder by other means.
+    pub fn has_changed(&self) {
+        self.changed.set(true);
+    }
+
     /// Makes sure that what was done in the folder survives a power cut.
     /// Call it before the state is saved: a state that knows files the disk
     /// lost would read as "removed here".

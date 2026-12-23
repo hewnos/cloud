@@ -156,6 +156,10 @@ pub struct Report {
     pub removed_here: Vec<String>,
     /// Files whose item was removed on the server.
     pub removed_there: Vec<String>,
+    /// Files and folders that were moved, here or on the server, because
+    /// they were on the other side: from where, and to where. Only
+    /// [`sync_files`](crate::sync_files) moves.
+    pub moved: Vec<(String, String)>,
     pub conflicts: Vec<Conflict>,
     /// Items left as they are; the rest went on. They are tried again the
     /// next time.

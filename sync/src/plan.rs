@@ -437,7 +437,7 @@ mod tests {
         fn know(&mut self, path: &str, thing: Thing, seen: bool) {
             let what = match thing {
                 File(contents) => What::File { hash: [contents; 32], stamp: None, etag: tag(contents), seen },
-                Folder => What::Folder { done: None },
+                Folder => What::Folder { done: None, inode: None },
             };
             let node = Node { parent: self.number(up(path)).expect("its folder is known"), name: last(path).into(), id: None, what };
             match self.number(path) {

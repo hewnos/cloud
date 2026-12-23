@@ -47,7 +47,7 @@ Tried with Nextcloud 34:
   - [x] Every stop (365) and every disk fault (221).
   - [x] What programs call: conflicts, settling, putting back, stopping: the same functions as for calendars.
   - [x] Against real Nextcloud.
-- [ ] 6. Renames and moves on both sides.
+- [x] 6. Renames and moves on both sides. (`moves.rs`. What is in doubt is removed and sent again.)
 - [ ] 7. Room: the limit for kept versions, a full disk, a full server.
 - [ ] 8. Large files in pieces, which go on where they stopped.
 - [ ] 9. Tests at random against both real servers, then an independent review.
