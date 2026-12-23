@@ -82,6 +82,8 @@ pub(crate) struct There {
     pub listed: HashMap<String, BTreeMap<String, Entry>>,
     /// Folders the server did not list. Nothing is known about them.
     pub failed: HashSet<String>,
+    /// By folder, names the server could say nothing about.
+    pub unreadable: HashMap<String, BTreeSet<String>>,
 }
 
 /// A folder here.
@@ -195,10 +197,18 @@ impl<'a> Planner<'a> {
             // look removed.
             names.extend(entries.keys().map(String::as_str).filter(|name| !passing(name)));
         }
+        let unreadable = if matches!(there, Inside::Listed(_)) { self.there.unreadable.get(path) } else { None };
+        names.extend(unreadable.into_iter().flatten().map(String::as_str).filter(|name| !passing(name)));
         let mut end = End::Gone;
         for name in names {
+            let stuck = unreadable.is_some_and(|all| all.contains(name));
             let path = if path.is_empty() { name.to_owned() } else { format!("{path}/{name}") };
             let number = known.and_then(|k| self.tree.find(k, name));
+            if stuck {
+                self.trouble(&path, Trouble::Unlisted);
+                end = end.max(End::Stuck);
+                continue;
+            }
             end = end.max(self.one(number, &path, name, here, there));
         }
         end

@@ -9,7 +9,7 @@
 //! removed folders to new ones. Whatever is in doubt is no move. Then it is
 //! removed and sent again, which is slower and just as right.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
@@ -145,7 +145,7 @@ impl<'a> Places<'a> {
         let mut at = ROOT;
         let mut folder = String::new();
         for name in path.split('/') {
-            if self.there.failed.contains(&folder) {
+            if self.there.failed.contains(&folder) || self.unreadable(&folder, name) {
                 return None;
             }
             // Not listed: nothing in it changed.
@@ -168,15 +168,22 @@ impl<'a> Places<'a> {
         Some(path.to_owned())
     }
 
+    fn unreadable(&self, folder: &str, name: &str) -> bool {
+        self.there.unreadable.get(folder).is_some_and(|all| all.contains(name))
+    }
+
     /// Whether the server has something at a path, as far as was listed.
     fn entry(&self, path: &str) -> Option<()> {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-        self.there.listed.get(folder).map(BTreeMap::keys)?.any(|n| n == name).then_some(())
+        let there = self.there.listed.get(folder).is_some_and(|entries| entries.contains_key(name)) || self.unreadable(folder, name);
+        there.then_some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::tree::{Stamp, Why};
 

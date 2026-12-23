@@ -14,11 +14,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::OFlags;
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::path::Arg;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -411,10 +413,25 @@ pub(crate) fn look_around(folder: &Path, tree: &Tree, max: usize, cancel: &Cance
     if !root.is_dir() {
         return Err(Error::Disk(ErrorKind::NotADirectory));
     }
+    let top = open_folder(CWD, folder)?;
     let mut here = Here::new();
-    let mut open = vec![(folder.to_owned(), String::new(), Some(ROOT), 0)];
-    while let Some((folder, path, known, depth)) = open.pop() {
-        let entries = match fs::read_dir(&folder).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
+    let mut open = vec![(String::new(), Some(ROOT), 0)];
+    while let Some((path, known, depth)) = open.pop() {
+        // By way of the open folders above it: one that was exchanged for a
+        // link since it was seen leads nowhere.
+        let folder = match below(&top, &path) {
+            Ok(folder) => folder,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                here.remove(&path);
+                continue;
+            }
+            Err(e) => {
+                let link = e.kind() == ErrorKind::NotADirectory || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
+                here.insert(path, Found::Blocked(if link { Why::NotAFile } else { Why::Disk(e.kind()) }));
+                continue;
+            }
+        };
+        let entries = match fs::read_dir(path_of(&folder)).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
             Ok(entries) => entries,
             // The top must be read, or everything would look removed.
             Err(e) if depth == 0 => return Err(e.into()),
@@ -444,7 +461,7 @@ pub(crate) fn look_around(folder: &Path, tree: &Tree, max: usize, cancel: &Cance
                 Ok(m) if m.is_dir() && m.dev() != root.dev() => Found::Blocked(Why::OtherDrive),
                 Ok(m) if m.is_dir() && depth + 1 >= MAX_DEPTH => Found::Blocked(Why::TooDeep),
                 Ok(m) if m.is_dir() => {
-                    open.push((entry.path(), inner.clone(), known, depth + 1));
+                    open.push((inner.clone(), known, depth + 1));
                     Found::Folder { inode: m.ino() }
                 }
                 Ok(m) if m.is_file() => match known.and_then(|k| tree.get(k)).map(|n| &n.what) {
@@ -463,6 +480,26 @@ pub(crate) fn look_around(folder: &Path, tree: &Tree, max: usize, cancel: &Cance
         }
     }
     Ok(here)
+}
+
+/// Opens a folder, and not what a link points to.
+pub(crate) fn open_folder(around: impl AsFd, name: impl Arg) -> io::Result<OwnedFd> {
+    Ok(openat(around, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+/// The same for one further down, name by name.
+pub(crate) fn below(top: &OwnedFd, path: &str) -> io::Result<OwnedFd> {
+    let mut folder = open_folder(top, ".")?;
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        folder = open_folder(&folder, name)?;
+    }
+    Ok(folder)
+}
+
+/// The path of an open folder. It stays right when the folder is moved.
+pub(crate) fn path_of(folder: &OwnedFd) -> PathBuf {
+    // The dot makes it the folder, not a link to it.
+    format!("/proc/self/fd/{}/.", folder.as_raw_fd()).into()
 }
 
 /// Reads a file for its hash. `None` when it is gone.

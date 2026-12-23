@@ -291,7 +291,8 @@ fn a_folder_is_listed() {
         <d:response><d:href>/files/broken</d:href><d:status>HTTP/1.1 500 X</d:status></d:response>"#,
     )
     .unwrap();
-    assert_eq!((list.etag.as_deref(), list.skipped, list.entries.len()), (Some("\"9\""), 2, 2));
+    assert_eq!((list.etag.as_deref(), list.skipped, list.entries.len()), (Some("\"9\""), 1, 2));
+    assert_eq!(list.unreadable, ["broken"]);
     let [folder, file] = &list.entries[..] else { panic!() };
     // An odd name stays one name.
     assert_eq!((folder.name.as_str(), folder.entry_type, folder.id.as_deref()), ("Träume /../", EntryType::Folder, Some("12")));

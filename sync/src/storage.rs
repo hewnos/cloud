@@ -53,6 +53,9 @@ pub struct FolderList {
     /// The folder's own tag.
     pub etag: Option<String>,
     pub entries: Vec<Entry>,
+    /// Names of entries the server could not say anything about just now.
+    /// They are neither there nor gone.
+    pub unreadable: Vec<String>,
     /// Entries whose names cannot be used.
     pub skipped: usize,
 }
@@ -106,7 +109,7 @@ impl Client {
         const PROPS: &str = "<d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><o:fileid/><o:permissions/><n:is-encrypted/>";
         let url = self.place(address)?;
         let answer = self.propfind(&url, u8::from(inside), PROPS)?;
-        let mut list = FolderList { etag: None, entries: Vec::new(), skipped: 0 };
+        let mut list = FolderList { etag: None, entries: Vec::new(), unreadable: Vec::new(), skipped: 0 };
         let mut itself = false;
         for response in multistatus(&answer)?.responses() {
             // Something was left out: it would look removed.
@@ -122,11 +125,15 @@ impl Client {
                 (itself, list.etag) = (true, response.etag());
                 continue;
             }
-            // Without a type it is one the server could not look at.
-            let (Some(name), Some(_)) = (name_in(&answer.url, &place)?, response.found(Ns::Dav, "resourcetype")) else {
+            let Some(name) = name_in(&answer.url, &place)? else {
                 list.skipped += 1;
                 continue;
             };
+            // Without a type it is one the server could not look at.
+            if response.found(Ns::Dav, "resourcetype").is_none() {
+                list.unreadable.push(name);
+                continue;
+            }
             let text = |ns, name| response.found(ns, name).map(|e| e.text.trim()).filter(|t| !t.is_empty());
             let entry_type = if is_folder { EntryType::Folder } else { EntryType::File { size: text(Ns::Dav, "getcontentlength").and_then(|t| t.parse().ok()) } };
             let may = |letters: &str| text(Ns::OwnCloud, "permissions").is_none_or(|p| letters.chars().all(|l| p.contains(l)));
@@ -279,7 +286,11 @@ impl Client {
         if entry.entry_type != EntryType::Folder {
             headers.push(("If-Match", entry.etag.clone().ok_or(NO_VERSION)?));
         }
-        no_folder(self.http.send(&self.inside(folder, &entry.name)?, &Call { method: "MOVE", headers, body: Vec::new() })?.status)
+        match self.http.send(&self.inside(folder, &entry.name)?, &Call { method: "MOVE", headers, body: Vec::new() })?.status {
+            // Some of it stayed where it was.
+            207 => Err(Error::Forbidden),
+            status => no_folder(status),
+        }
     }
 
     /// Removes a file, but only the version that was listed.
@@ -299,7 +310,7 @@ impl Client {
     pub fn remove_empty_folder(&self, folder: &str, name: &str) -> Result<()> {
         let url = self.inside(folder, name)?;
         let list = self.folder(url.as_str())?;
-        if !list.entries.is_empty() || list.skipped > 0 {
+        if !list.entries.is_empty() || !list.unreadable.is_empty() || list.skipped > 0 {
             return Err(Error::ChangedOnServer);
         }
         match self.http.send(&url, &Call { method: "DELETE", ..Call::default() })?.status {

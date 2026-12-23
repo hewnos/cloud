@@ -11,9 +11,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Seek, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, Mode, OFlags, fadvise, mkdirat, openat, unlinkat};
@@ -29,7 +29,7 @@ use crate::moves::{Move, moves};
 use crate::plan::{Act, Plan, Step, There, Trouble, plan};
 use crate::room::{Disk, make_room, same_disk};
 use crate::storage::{Entry, EntryType, Large, Only};
-use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, look_around, passing, usable_here};
+use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, below, look_around, passing, path_of, read_through, usable_here};
 
 /// How often a run starts over by itself.
 const ROUNDS: usize = 5;
@@ -68,7 +68,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, halves: HashSet::new(), looked: Here::new(), unsent: HashMap::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
@@ -89,7 +89,6 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
     // After any trouble, also in an earlier round, the next run looks for
     // files between two places.
     if result.is_ok() && !run.trouble {
-        run.drop_partial();
         run.tree.set_note("busy", Value::Null);
     }
     let saved = run.save();
@@ -111,12 +110,6 @@ fn pair_of(note: &Value) -> (u64, u64) {
     (note[0].as_u64().unwrap_or(0), note[1].as_u64().unwrap_or(0))
 }
 
-/// The path of an open folder. It stays right when the folder is moved.
-fn path_of(folder: &OwnedFd) -> PathBuf {
-    // The dot makes it the folder, not a link to it.
-    format!("/proc/self/fd/{}/.", folder.as_raw_fd()).into()
-}
-
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
@@ -133,11 +126,7 @@ struct Room {
 
 /// Opens a folder, name by name and never through a link.
 fn open_room(top: &OwnedFd, state: &Path, path: &str) -> std::io::Result<Room> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut folder = openat(top, ".", flags, Mode::empty())?;
-    for name in path.split('/').filter(|name| !name.is_empty()) {
-        folder = openat(&folder, name, flags, Mode::empty())?;
-    }
+    let folder = below(top, path)?;
     let place = Place::of_files(&path_of(&folder), state, path);
     Ok(Room { folder, place })
 }
@@ -200,8 +189,16 @@ struct Run<'a> {
     counted: bool,
     rooms: HashMap<String, Room>,
     waiting: Vec<Arrival>,
-    /// Numbers for half files.
+    /// For the names of half files, which nobody may ever use twice: this
+    /// run, and a number.
+    run: String,
     parts: usize,
+    /// Half files this run left for the next one.
+    halves: HashSet<String>,
+    /// The folder as this round found it.
+    looked: Here,
+    /// Contents of new files that did not get to the server in this round.
+    unsent: HashMap<Hash, usize>,
     unsaved: usize,
     report: Report,
     /// The tags of the folders listed in this round.
@@ -256,6 +253,7 @@ impl Run<'_> {
             for (path, trouble) in &plan.troubles {
                 self.fail(path, trouble_reason(*trouble));
             }
+            self.looked = here;
             self.carry_out(&plan)?;
             for (path, tag) in std::mem::take(&mut self.tags) {
                 // Before another round nothing is done: it must see all this
@@ -341,10 +339,14 @@ impl Run<'_> {
         let mut there = There::default();
         let mut count = 0;
         let mut open = vec![String::new()];
+        let mut busy = 0;
         while let Some(path) = open.pop() {
             let list = match self.client.folder(&self.client.below(&self.remote, &path)?) {
                 Ok(list) => list,
-                Err(e) if !path.is_empty() && about_one_item(&e) => {
+                // Nextcloud says "busy" for a drive that is away. If all
+                // else says so too, the server itself is.
+                Err(e) if !path.is_empty() && (about_one_item(&e) || matches!(e, Error::Busy { .. }) && busy < 10) => {
+                    busy += usize::from(matches!(e, Error::Busy { .. }));
                     if e != Error::NotFound {
                         self.fail(&path, server_problem(&e));
                     }
@@ -359,6 +361,9 @@ impl Run<'_> {
             }
             if list.skipped > 0 {
                 self.report.problems.push(Problem { file: path.clone(), reason: ProblemReason::UnusableName });
+            }
+            if !list.unreadable.is_empty() {
+                there.unreadable.insert(path.clone(), list.unreadable.into_iter().collect());
             }
             let mut inside = BTreeMap::new();
             for entry in list.entries {
@@ -604,6 +609,12 @@ impl Run<'_> {
     }
 
     fn carry_out(&mut self, plan: &Plan) -> Result<()> {
+        self.unsent.clear();
+        for step in plan.steps.iter().filter(|step| step.act == Act::SendNew) {
+            if let Some(Found::File { hash, .. }) = self.looked.get(&step.path) {
+                *self.unsent.entry(*hash).or_default() += 1;
+            }
+        }
         for step in &plan.steps {
             self.client.options().cancel.check()?;
             match step.act {
@@ -619,6 +630,9 @@ impl Run<'_> {
             self.one_done()?;
         }
         self.flush()?;
+        // Every file that is wanted had its turn: halves of others go, or
+        // their folders could not be removed.
+        self.drop_partial();
         let agreed = self.numbers("remove");
         for step in &plan.removals {
             self.client.options().cancel.check()?;
@@ -643,7 +657,11 @@ impl Run<'_> {
 
     fn one_done(&mut self) -> Result<()> {
         self.unsaved += 1;
-        if self.unsaved >= TOGETHER {
+        if self.rooms.len() > ROOMS {
+            // Files that wait hold their folders open.
+            self.flush()?;
+            self.save()?;
+        } else if self.unsaved >= TOGETHER {
             self.save()?;
         }
         Ok(())
@@ -778,7 +796,12 @@ impl Run<'_> {
     fn make_here(&mut self, step: &Step) -> Result<()> {
         self.count_on()?;
         let (folder, name) = split(&step.path);
-        let made = self.room(folder).and_then(|room| Ok(mkdirat(&room.folder, name, Mode::from_raw_mode(0o777))?));
+        let made = self.room(folder).and_then(|room| {
+            mkdirat(&room.folder, name, Mode::from_raw_mode(0o777))?;
+            // The state may not know it before the disk does.
+            room.place.has_changed();
+            Ok(())
+        });
         match made {
             Ok(()) => self.know_folder(step),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => self.race(&step.path),
@@ -856,7 +879,7 @@ impl Run<'_> {
         let begun = self.take_partial(&step.path, &entry);
         let part = begun.as_ref().map_or_else(|| {
             self.parts += 1;
-            format!(".hewn-sync.{}.part", self.parts)
+            format!(".hewn-sync.{}-{}.part", self.run, self.parts)
         }, |(part, _)| part.clone());
         let made = self.room(folder).and_then(|room| {
             let path = room.place.folder.join(&part);
@@ -864,7 +887,6 @@ impl Run<'_> {
                 let file = OpenOptions::new().read(true).write(true).custom_flags(OFlags::NOFOLLOW.bits() as i32).open(&path)?;
                 return Ok((path, file));
             }
-            let _ = fs::remove_file(&path);
             // A file keeps its permissions over versions.
             let mode = room.place.folder.join(name).symlink_metadata().ok().filter(fs::Metadata::is_file).map(|m| m.mode() & 0o777);
             // Never more open than the old one, not even for a moment. The
@@ -881,7 +903,9 @@ impl Run<'_> {
             Err(_) if begun.is_some() => return self.raced(&step.path),
             Err(e) => return self.disk(&step.path, &e),
         };
-        let mut to = Counted { file: &file, sha: Sha256::new(), size: 0 };
+        // A server may say no size and never end.
+        let room = Disk::of(&path_of(&self.top)).map_or(u64::MAX, |disk| disk.free.saturating_sub(disk.spare()));
+        let mut to = Counted { file: &file, sha: Sha256::new(), size: 0, room };
         let mut got = Ok(());
         let mut whole = begun.is_none();
         if let Some((_, length)) = begun {
@@ -946,19 +970,21 @@ impl Run<'_> {
         let mut all = self.tree.note("partial").as_array().cloned().unwrap_or_default();
         all.push(json!({ "file": path, "etag": entry.etag, "part": part, "length": size }));
         self.tree.set_note("partial", all.into());
+        self.halves.insert(part.to_owned());
         true
     }
 
-    /// Nobody waits for these halves any more.
+    /// Nobody waits for the halves of earlier runs any more.
     fn drop_partial(&mut self) {
-        for its in self.tree.note("partial").as_array().cloned().into_iter().flatten() {
+        let (keep, go): (Vec<Value>, Vec<Value>) = self.tree.note("partial").as_array().cloned().into_iter().flatten().partition(|p| p["part"].as_str().is_some_and(|part| self.halves.contains(part)));
+        for its in go {
             if let (Some(path), Some(part)) = (its["file"].as_str(), its["part"].as_str())
                 && let Ok(room) = self.room(split(path).0)
             {
                 let _ = fs::remove_file(room.place.folder.join(part));
             }
         }
-        self.tree.set_note("partial", Value::Null);
+        self.tree.set_note("partial", if keep.is_empty() { Value::Null } else { keep.into() });
     }
 
     /// Puts all files that came into their places.
@@ -978,6 +1004,16 @@ impl Run<'_> {
 
     fn put(&mut self, arrival: Arrival) -> Result<()> {
         let Arrival { step, entry, file, ready, .. } = arrival;
+        // Nobody else makes files of this name. Still: what goes into the
+        // place must be what was added up.
+        let is_it = |m: &fs::Metadata| file.metadata().is_ok_and(|f| (f.dev(), f.ino()) == (m.dev(), m.ino()));
+        if !ready.path.symlink_metadata().is_ok_and(|m| is_it(&m)) {
+            return self.raced(&step.path);
+        }
+        if self.is_the_same(&step, &entry, ready.hash)? {
+            let _ = fs::remove_file(&ready.path);
+            return Ok(());
+        }
         if let Err(e) = file.sync_all() {
             let _ = fs::remove_file(&ready.path);
             return if is_full(&Error::Disk(e.kind())) {
@@ -990,6 +1026,10 @@ impl Run<'_> {
         // One the server was never seen to have may be the only one.
         let (known, mine): (Vec<Hash>, bool) = (known.iter().map(|k| k.0).collect(), known.is_some_and(|k| !k.1));
         let (hash, part) = (ready.hash, ready.path.clone());
+        // The contents are known up to here. Being put in its place changes
+        // neither of these, an edit from then on does.
+        let looks = |file: &File| file.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+        let before = looks(&file);
         let put = match self.room(folder) {
             Ok(room) => room.place.put(name, Fill::Ready(ready), &known, mine),
             Err(e) => Err(e),
@@ -1007,12 +1047,59 @@ impl Run<'_> {
                 return self.disk(&step.path, &e);
             }
         }
-        // It is ours, so its stamp counts at once: an edit from here on
-        // gives it another.
-        let stamp = file.metadata().ok().map(|m| Stamp::of(&m)).filter(|s| !s.is_coarse());
+        let stamp = file.metadata().ok().map(|m| Stamp::of(&m)).filter(|s| !s.is_coarse() && looks(&file) == before);
         self.set(&step.path, step.node, entry.id, What::File { hash, stamp, etag: entry.etag.unwrap_or_default(), seen: true });
         self.report.received.push(step.path);
         Ok(())
+    }
+
+    /// Whether what came is what is here already, or what was here before.
+    /// Then nothing is exchanged: a program may have the file open, and what
+    /// it writes would go into one that is thrown away. Only the tag is
+    /// noted.
+    fn is_the_same(&mut self, step: &Step, entry: &Entry, hash: Hash) -> Result<bool> {
+        let (folder, name) = split(&step.path);
+        let etag = entry.etag.clone().unwrap_or_default();
+        let node = step.node.and_then(|n| Some((n, self.tree.get(n)?.what.clone())));
+        let known = node.as_ref().and_then(|(n, what)| if let What::File { hash, stamp, .. } = what { Some((*n, *hash, *stamp)) } else { None });
+        let here = match self.looked.get(&step.path) {
+            Some(Found::File { hash, stamp }) => Some((*hash, *stamp)),
+            _ => None,
+        };
+        if let Some((its, _)) = here
+            && its == hash
+        {
+            // As it was looked at? If that is not sure, it is read again.
+            let Ok(room) = self.room(folder) else { return Ok(false) };
+            let path = room.place.folder.join(name);
+            let now = path.symlink_metadata().ok().map(|m| Stamp::of(&m));
+            let found = match here {
+                Some((_, Some(stamp))) if now == Some(stamp) => Some(Some(stamp)),
+                _ => match read_through(&path, &self.client.options().cancel)? {
+                    Some(Found::File { hash: again, stamp }) if again == hash => Some(stamp),
+                    _ => None,
+                },
+            };
+            let Some(stamp) = found else { return Ok(false) };
+            self.count_on()?;
+            self.set(&step.path, step.node, entry.id.clone(), What::File { hash, stamp, etag, seen: true });
+            return Ok(true);
+        }
+        // The server still has the version from before, under a new tag or
+        // under the first one it tells of. So only this side changed, by an
+        // edit or a removal, and that goes there in the next round.
+        if let Some((number, its, stamp)) = known
+            && its == hash
+            && step.entry.is_some()
+            && !etag.is_empty()
+            && !self.numbers("restore").contains(&number)
+        {
+            self.count_on()?;
+            self.set(&step.path, step.node, entry.id.clone(), What::File { hash, stamp, etag, seen: true });
+            self.race(&step.path);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn send(&mut self, step: &Step) -> Result<()> {
@@ -1085,6 +1172,11 @@ impl Run<'_> {
         }
         self.set(&step.path, step.node, None, What::File { hash, stamp, etag: etag.unwrap_or_default(), seen: false });
         self.report.sent.push(step.path.clone());
+        if let Some(Found::File { hash, .. }) = self.looked.get(&step.path)
+            && let Some(count) = self.unsent.get_mut(hash)
+        {
+            *count = count.saturating_sub(1);
+        }
         Ok(())
     }
 
@@ -1126,6 +1218,12 @@ impl Run<'_> {
         let from = self.client.below(&self.remote, folder)?;
         let removed = match self.tree.get(number).map(|n| n.what.clone()) {
             _ if back => return self.raced(&step.path),
+            // It has another name here now, and the server did not take that
+            // one. What it has is the only copy there.
+            Some(What::File { hash, .. }) if self.unsent.get(&hash).is_some_and(|n| *n > 0) => {
+                self.leave(&step.path);
+                return Ok(());
+            }
             Some(What::File { etag, .. }) if !etag.is_empty() => {
                 let entry = Entry { name: name.to_owned(), entry_type: EntryType::File { size: None }, etag: Some(etag), id: None, modified: None, can_write: true, can_remove: true, can_move: true, encrypted: false };
                 self.client.remove_file(&from, &entry)
@@ -1144,6 +1242,11 @@ impl Run<'_> {
                     self.report.removed_there.push(step.path.clone());
                 }
                 self.tree.forget(number);
+                Ok(())
+            }
+            // Something in it is not synced, or came this moment.
+            Err(Error::ChangedOnServer) if !was_file => {
+                self.fail(&step.path, ProblemReason::NotEmpty);
                 Ok(())
             }
             // It may only be read. So it comes back, in the next round.
@@ -1228,6 +1331,8 @@ struct Counted<'a> {
     file: &'a File,
     sha: Sha256,
     size: u64,
+    /// So many bytes and no more may still come.
+    room: u64,
 }
 
 impl Counted<'_> {
@@ -1267,6 +1372,7 @@ impl Counted<'_> {
 
 impl Write for Counted<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.room = self.room.checked_sub(bytes.len() as u64).ok_or(ErrorKind::StorageFull)?;
         let n = self.file.write(bytes)?;
         self.sha.update(&bytes[..n]);
         self.size += n as u64;

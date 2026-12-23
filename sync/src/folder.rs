@@ -219,8 +219,8 @@ pub enum ProblemReason {
     /// Encrypted on the person's devices by another program. Only that one
     /// can read it.
     Encrypted,
-    /// The folder is gone on the server, but something that is not synced
-    /// is still in it here.
+    /// The folder is gone on one side, but something that is not synced is
+    /// still in it on the other.
     NotEmpty,
     /// The file could not be read or written.
     Disk(ErrorKind),
