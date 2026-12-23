@@ -172,3 +172,163 @@ impl<'a> Places<'a> {
         self.there.listed.get(folder).map(BTreeMap::keys)?.any(|n| n == name).then_some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Entry;
+    use crate::tree::{Stamp, Why};
+
+    /// Paths that end with `/` are folders. A file is its contents, or its
+    /// number on the disk after a `@`; a folder is its number.
+    type All<'a> = &'a [(&'a str, &'a str)];
+
+    fn hash(text: &str) -> Hash {
+        Sha256::digest(text.split('@').next().unwrap()).into()
+    }
+
+    fn stamp(text: &str) -> Option<Stamp> {
+        Some(Stamp { inode: text.split_once('@')?.1.parse().ok()?, ..Stamp::default() })
+    }
+
+    /// What was: its number on the server is its place in the list.
+    fn known(side: All<'_>) -> Tree {
+        let mut tree = Tree::load(std::path::Path::new("/nowhere/at/all"), Some("x")).unwrap();
+        for (n, (path, thing)) in side.iter().enumerate() {
+            let path = path.trim_end_matches('/');
+            let parent = path.rsplit_once('/').map_or(ROOT, |(up, _)| up.split('/').try_fold(ROOT, |at, name| tree.find(at, name)).unwrap());
+            let what = match thing.parse() {
+                Ok(inode) => What::Folder { done: None, inode: Some(inode) },
+                Err(_) => What::File { hash: hash(thing), stamp: stamp(thing), etag: "e".into(), seen: true },
+            };
+            tree.add(Node { parent, name: path.rsplit('/').next().unwrap().into(), id: Some(n.to_string()), what });
+        }
+        tree
+    }
+
+    fn here(side: All<'_>) -> Here {
+        side.iter().map(|(path, thing)| {
+            let found = match thing.parse() {
+                Ok(inode) => Found::Folder { inode },
+                Err(_) if *thing == "?" => Found::Blocked(Why::Changing),
+                Err(_) => Found::File { hash: hash(thing), stamp: stamp(thing) },
+            };
+            (path.trim_end_matches('/').to_owned(), found)
+        }).collect()
+    }
+
+    /// Path and number of everything on the server.
+    fn there(side: All<'_>) -> There {
+        let mut there = There::default();
+        there.listed.insert(String::new(), BTreeMap::new());
+        for (path, id) in side {
+            let entry_type = if path.ends_with('/') { EntryType::Folder } else { EntryType::File { size: Some(1) } };
+            let path = path.trim_end_matches('/');
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if entry_type == EntryType::Folder {
+                there.listed.entry(path.to_owned()).or_default();
+            }
+            let entry = Entry { name: name.into(), entry_type, etag: None, id: Some((*id).into()), modified: None, can_write: true, can_remove: true, can_move: true, encrypted: false };
+            there.listed.entry(folder.to_owned()).or_default().insert(name.to_owned(), entry);
+        }
+        there
+    }
+
+    fn found(was: All<'_>, now_here: All<'_>, now_there: All<'_>) -> Vec<String> {
+        moves(&known(was), &here(now_here), &there(now_there), &HashSet::new()).into_iter().map(|m| format!("{} {} > {}", match m.side { Some(Side::ThisComputer) => "here", Some(Side::Server) => "there", None => "both" }, m.from, m.to)).collect()
+    }
+
+    const NONE: [&str; 0] = [];
+
+    #[test]
+    fn files() {
+        let was: All = &[("a", "one@1"), ("b", "two@2")];
+        let same: All = &[("a", "0"), ("b", "1")];
+        assert_eq!(found(was, was, same), NONE);
+        assert_eq!(found(was, &[("c", "one@1"), ("b", "two@2")], same), ["there a > c"]);
+        assert_eq!(found(was, was, &[("c", "0"), ("b", "1")]), ["here a > c"]);
+        assert_eq!(found(was, &[("c", "one@1"), ("b", "two@2")], &[("c", "0"), ("b", "1")]), ["both a > c"]);
+        assert_eq!(found(was, &[("c", "one@1"), ("b", "two@2")], &[("d", "0"), ("b", "1")]), ["here c > d"]);
+        // Edited here and moved there still moves; edited and moved here is
+        // in doubt.
+        assert_eq!(found(was, &[("a", "edited@1"), ("b", "two@2")], &[("c", "0"), ("b", "1")]), ["here a > c"]);
+        assert_eq!(found(was, &[("c", "edited@1"), ("b", "two@2")], same), NONE);
+        // Moved on one side and removed on the other.
+        assert_eq!(found(was, &[("b", "two@2")], &[("c", "0"), ("b", "1")]), NONE);
+        assert_eq!(found(was, &[("c", "one@1"), ("b", "two@2")], &[("b", "1")]), NONE);
+        // Somebody made another one where it was.
+        assert_eq!(found(was, was, &[("a", "9"), ("b", "1"), ("c", "0")]), ["here a > c"]);
+        // Two that change places, and a place that is taken.
+        assert_eq!(found(was, was, &[("a", "1"), ("b", "0")]), NONE);
+        assert_eq!(found(was, &[("a", "one@1"), ("b", "two@2"), ("c", "x@3")], &[("c", "0"), ("b", "1")]), NONE);
+        assert_eq!(found(was, &[("c", "one@1"), ("b", "two@2")], &[("a", "0"), ("b", "1"), ("c", "9")]), NONE);
+        // The place of something known that is gone.
+        assert_eq!(found(was, &[("a", "one@1")], &[("b", "0")]), NONE);
+        // A copy of one that is still there.
+        assert_eq!(found(was, &[("a", "one@1"), ("b", "two@2"), ("c", "one@5")], same), NONE);
+    }
+
+    #[test]
+    fn which_of_several() {
+        // The same contents twice: the disk's number decides, then the name.
+        let was: All = &[("x/", "7"), ("a", "one@1"), ("b", "one@2")];
+        let same: All = &[("x/", "0"), ("a", "1"), ("b", "2")];
+        assert_eq!(found(was, &[("x/", "7"), ("c", "one@2"), ("d", "one@1")], same), ["there a > d", "there b > c"]);
+        assert_eq!(found(was, &[("x/", "7"), ("x/b", "one"), ("x/a", "one")], same), ["there a > x/a", "there b > x/b"]);
+        // Empty files are all the same.
+        assert_eq!(found(&[("a", "")], &[("c", "")], &[("a", "0")]), NONE);
+        // One number in two places is a share or a mount.
+        assert_eq!(found(&[("a", "one@1")], &[("a", "one@1")], &[("c", "0"), ("d", "0")]), NONE);
+        // A number that now stands for the other type.
+        assert_eq!(found(&[("a", "one@1")], &[("a", "one@1")], &[("c/", "0")]), NONE);
+    }
+
+    #[test]
+    fn folders() {
+        let was: All = &[("a/", "7"), ("a/1", "one@1"), ("a/b/", "8"), ("a/b/2", "two@2")];
+        let same: All = &[("a/", "0"), ("a/1", "1"), ("a/b/", "2"), ("a/b/2", "3")];
+        // As one, not by the piece.
+        assert_eq!(found(was, &[("z/", "7"), ("z/1", "one@1"), ("z/b/", "8"), ("z/b/2", "two@2")], same), ["there a > z"]);
+        assert_eq!(found(was, was, &[("z/", "0"), ("z/1", "1"), ("z/b/", "2"), ("z/b/2", "3")]), ["here a > z"]);
+        assert_eq!(found(was, &[("a/", "7"), ("a/1", "one@1"), ("c/", "8"), ("c/2", "two@2")], same), ["there a/b > c"]);
+        // The disk's number alone is not enough: nothing known is in it.
+        assert_eq!(found(was, &[("z/", "7"), ("z/new", "x@9")], same), NONE);
+        assert_eq!(found(was, &[("z/", "7"), ("z/1", "another@9")], same), NONE);
+        // Something in it is enough, even if the rest was changed.
+        assert_eq!(found(was, &[("z/", "7"), ("z/1", "another@9"), ("z/b/", "8")], same), ["there a > z"]);
+        // Never into itself, by way of a new folder with the old name; what
+        // is in it moves.
+        assert_eq!(found(&[("a/", "7"), ("a/1", "one@1")], &[("a/", "7"), ("a/1", "one@1")], &[("a/", "9"), ("a/in/", "0"), ("a/in/1", "1")]), ["here a/1 > a/in/1"]);
+        // Two that would meet: the second waits for the next round.
+        assert_eq!(found(&[("a/", "7"), ("a/1", "one@1"), ("f", "two@2")], &[("a/", "7"), ("a/1", "one@1"), ("f", "two@2")], &[("z/", "0"), ("z/1", "1"), ("z/f", "2")]), ["here a > z"]);
+    }
+
+    #[test]
+    fn in_doubt() {
+        let was: All = &[("a/", "7"), ("a/1", "one@1"), ("b/", "8"), ("b/2", "two@2")];
+        // The folder it was in cannot be read here.
+        assert_eq!(found(was, &[("a", "?"), ("b/", "8"), ("b/2", "two@2"), ("c", "one@5")], &[("a/", "0"), ("a/1", "1"), ("b/", "2"), ("b/2", "3")]), NONE);
+        // Or could not be listed there.
+        let mut now = there(&[("a/", "0"), ("b/", "2"), ("b/2", "3"), ("c", "1")]);
+        assert_eq!(moves(&known(was), &here(was), &now, &HashSet::new()).len(), 1);
+        now.listed.remove("a");
+        now.failed.insert("a".into());
+        assert_eq!(moves(&known(was), &here(was), &now, &HashSet::new()), []);
+        // Moved here, but nobody knows whether it is still there.
+        let moved = here(&[("a/", "7"), ("c", "one@1"), ("b/", "8"), ("b/2", "two@2")]);
+        let without_c = |mut there: There| {
+            there.listed.get_mut("").unwrap().remove("c");
+            there
+        };
+        let mut now = without_c(now);
+        assert_eq!(moves(&known(was), &moved, &now, &HashSet::new()), []);
+        // Not listed because nothing changed in it: it is where it was.
+        now.failed.clear();
+        assert_eq!(moves(&known(was), &here(was), &now, &HashSet::new()), []);
+        assert_eq!(moves(&known(was), &moved, &now, &HashSet::new()).len(), 1);
+        // One that could not be moved before is left to the other way.
+        let now = there(&[("a/", "0"), ("a/one", "1"), ("b/", "2"), ("b/2", "3")]);
+        assert_eq!(moves(&known(was), &here(was), &now, &HashSet::new()).len(), 1);
+        assert_eq!(moves(&known(was), &here(was), &now, &HashSet::from([2])), []);
+    }
+}

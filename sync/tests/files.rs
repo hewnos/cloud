@@ -1240,6 +1240,7 @@ fn a_move_that_does_not_work() {
     data.lock().unwrap().refuses = Some(("MOVE".into(), 403));
     let report = a.sync();
     assert_eq!((report.moved.len(), report.sent, report.removed_there, report.problems.len()), (0, vec!["z".to_owned()], vec!["a".to_owned()], 0));
+    assert_eq!(data.lock().unwrap().log.iter().filter(|l| l.starts_with("MOVE")).count(), 1, "tried again and again");
     data.lock().unwrap().refuses = None;
     quiet(&data, &a);
     fs::rename(a.file("b"), a.file("y")).unwrap();
