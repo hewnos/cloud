@@ -518,7 +518,8 @@ impl Place {
         match moved {
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                 let part = parent(&copy).join(PART);
-                write_new(&part, Fill::File(from))?;
+                let (file, _) = write_open(&part, Fill::File(from), self.exact)?;
+                synced(&part, &file)?;
                 fs::rename(part, &copy)?;
                 sync_folder_entry(parent(&copy))?;
                 fs::remove_file(from)?;
@@ -679,7 +680,9 @@ fn write_open(path: &Path, fill: Fill<'_>, exact: bool) -> io::Result<(File, Has
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    // A copy of a person's own file stays as open to others as it was.
+    let like = if let (true, Fill::File(from)) = (exact, &fill) { Some(fs::metadata(from)?) } else { None };
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(like.as_ref().map_or(0o600, |m| m.mode() & 0o777)).open(path)?;
     let mut hasher = Hasher { exact, ..Hasher::default() };
     let mut add = |bytes: &[u8]| {
         hasher.update(bytes);
@@ -701,6 +704,9 @@ fn write_open(path: &Path, fill: Fill<'_>, exact: bool) -> io::Result<(File, Has
     if let Err(e) = written {
         let _ = fs::remove_file(path);
         return Err(e);
+    }
+    if let Some(time) = like.and_then(|m| m.modified().ok()) {
+        let _ = file.set_modified(time);
     }
     Ok((file, hasher.finish()))
 }

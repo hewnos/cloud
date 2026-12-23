@@ -23,7 +23,7 @@ mod xml;
 
 pub use dav::{Changes, Client, Collection, CollectionType, Item, Listed};
 pub use error::{CertificateProblem, CertificateReason, Error, Fingerprint, Result, Side, TrustedCertificate};
-pub use filesync::{files_status, sync_files};
+pub use filesync::sync_files;
 pub use folder::{Answer, Conflict, LastError, Problem, ProblemReason, Question, RemovedFile, Report, Settle, Status, StoredProblem, conflicts, delete_copies, put_back, removed_files, replaced_files, settle, status, stop_syncing, sync_folder};
 pub use http::{Cancel, Options, Secret};
 pub use storage::{Entry, EntryType, FolderList, Only};

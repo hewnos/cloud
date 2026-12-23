@@ -272,3 +272,115 @@ fn files_on_nextcloud() {
     assert_eq!(client.folder(&folder), Err(Error::NotFound));
     std::fs::remove_file(path).unwrap();
 }
+
+/// Two computers and a folder of files on a real Nextcloud.
+#[test]
+fn a_folder_of_files_on_nextcloud() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    if !on() {
+        return;
+    }
+    fn walk(top: &Path, path: &str, all: &mut BTreeMap<String, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(top.join(path)).unwrap().flatten() {
+            let inner = format!("{path}{}", entry.file_name().into_string().unwrap());
+            if inner == ".hewn-sync" {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                walk(top, &format!("{inner}/"), all);
+                all.insert(inner, None);
+            } else {
+                all.insert(inner, Some(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let client = client(NEXTCLOUD);
+    let home = client.files().unwrap();
+    let name = format!("sync {}", std::process::id());
+    client.make_folder(&home, &name).unwrap();
+    let remote = format!("{home}{}/", name.replace(' ', "%20"));
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+    let _ = fs::remove_dir_all(&base);
+    let folder = |c: &str| base.join(c).join("folder");
+    let state = |c: &str| base.join(c).join("state");
+    let sync = |c: &str| {
+        let mut answer = Answer::None;
+        loop {
+            match sync_files(&client, &remote, &folder(c), &state(c), answer) {
+                Err(Error::ManyRemovals { side, .. }) => answer = Answer::Remove { side },
+                other => return other.unwrap(),
+            }
+        }
+    };
+    let all = |c: &str| {
+        let mut all = BTreeMap::new();
+        walk(&folder(c), "", &mut all);
+        all
+    };
+    let settled = |what: &str| {
+        for c in ["a", "b", "a", "b"] {
+            sync(c);
+        }
+        assert_eq!(all("a"), all("b"), "{what}");
+        for c in ["a", "b"] {
+            assert_eq!(sync(c), Report::default(), "{what}: {c} is not quiet");
+        }
+    };
+    let write = |c: &str, path: &str, contents: &[u8]| {
+        let path: PathBuf = folder(c).join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    let big: Vec<u8> = (0..12_000_000_u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    for (path, contents) in [("Fotos/Träume & 100% #1?.jpg", &big[..]), ("Fotos/leer", b""), ("Texte/a:b*c.txt", b"1\r\n2\n"), ("Texte/ends.", b"x"), ("Texte/ lead", b"x"), (".config/x/y", b"hidden"), ("日本語/ファイル", b"x"), ("Case", b"1"), ("case", b"2")] {
+        write("a", path, contents);
+    }
+    fs::create_dir_all(folder("a").join("empty/deep")).unwrap();
+    let report = sync("a");
+    assert_eq!((report.sent.len(), report.problems.as_slice()), (9, &[][..]));
+    assert_eq!(sync("b").received.len(), 9);
+    assert_eq!(all("a"), all("b"));
+    settled("everything new");
+
+    // Nothing changed: one question to the server is enough, and quick.
+    let start = std::time::Instant::now();
+    sync("a");
+    println!("nothing to do: {:?}", start.elapsed());
+
+    write("a", "Texte/ends.", b"mine");
+    write("b", "Texte/ends.", b"theirs");
+    write("a", "Fotos/leer", b"no more");
+    fs::remove_dir_all(folder("b").join(".config")).unwrap();
+    fs::remove_file(folder("b").join("Case")).unwrap();
+    write("b", "Case/now a folder", b"x");
+    fs::remove_dir_all(folder("a").join("empty")).unwrap();
+    write("a", "empty", b"now a file");
+    settled("changes on both sides");
+    assert_eq!(conflicts(&state("a")).unwrap().len() + conflicts(&state("b")).unwrap().len(), 1);
+    let now = all("a");
+    assert!(now["empty"].as_deref() == Some(b"now a file") && now.contains_key("Case/now a folder") && !now.contains_key(".config"), "{:?}", now.keys());
+
+    // Renamed here: moved there, or removed and sent again; the same in the end.
+    fs::rename(folder("a").join("Fotos"), folder("a").join("Bilder")).unwrap();
+    settled("a folder renamed");
+    assert_eq!(all("b")["Bilder/Träume & 100% #1?.jpg"].as_deref(), Some(&big[..]));
+
+    // Names Nextcloud refuses stay here, and are said.
+    write("a", "back\\slash", b"x");
+    write("a", ".htaccess", b"x");
+    write("a", "fine", b"x");
+    let report = sync("a");
+    println!("{:?}", report.problems);
+    assert_eq!((report.sent, report.problems.len()), (vec!["fine".to_owned()], 2));
+    fs::remove_file(folder("a").join("back\\slash")).unwrap();
+    fs::remove_file(folder("a").join(".htaccess")).unwrap();
+    settled("without those names");
+
+    for c in ["a", "b"] {
+        assert_eq!(stop_syncing(&folder(c), &state(c), false).unwrap(), Vec::<String>::new());
+    }
+    assert!(client.folder(&remote).unwrap().entries.len() > 4);
+    fs::remove_dir_all(&base).unwrap();
+}

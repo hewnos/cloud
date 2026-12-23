@@ -423,7 +423,7 @@ mod tests {
 
     impl World {
         fn new(known: &Side, here: Side, there: Side) -> Self {
-            let mut world = Self { tree: Tree::load(std::path::Path::new("/nowhere/at/all"), "x").unwrap(), here, there, kept: Vec::new(), restore: HashSet::new(), stuck: HashSet::new() };
+            let mut world = Self { tree: Tree::load(std::path::Path::new("/nowhere/at/all"), Some("x")).unwrap(), here, there, kept: Vec::new(), restore: HashSet::new(), stuck: HashSet::new() };
             for (path, thing) in known {
                 world.know(path, *thing, true);
             }

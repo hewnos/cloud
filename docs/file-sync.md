@@ -33,7 +33,7 @@ Tried with Nextcloud 34:
 
 - It checks `If-Match` for sending, moving and removing a file. For a folder it answers 412 whatever the tag is, right or wrong; the `If` header is no better.
 - A move keeps a file's tag and number. Removing goes to the trash.
-- A folder's tag changes when something deep inside it does.
+- A folder's tag changes when something deep inside it does. Plain WebDAV servers do not do this, so their folders are all listed each time.
 - Names it refuses: with a backslash or a line break and those ending in `.part` (400), `.htaccess` (500).
 
 ## Steps
@@ -42,11 +42,11 @@ Tried with Nextcloud 34:
 - [x] 2. Many files at once: measure where the time goes and write to the disk less often without losing safety. This helps calendars and contacts too. (Nearly all of it was waiting for each file to be safe on the disk. Fifty are written and started at once now, then waited for: 1,000 new items take 1 s instead of 41 s on a busy computer.)
 - [x] 3. The state for a tree of folders, and the looking for changes on this computer. (`tree.rs`: a journal with a hash for each line, so a large tree is not written anew each time.)
 - [x] 4. Deciding: one function without disk or network from (known, here, there) to what is to be done, tested with every combination. (`plan.rs`: 6,750 combinations and random trees.)
-- [ ] 5. Doing it, with every stop and every disk fault tested, as for calendars.
+- [x] 5. Doing it, with every stop and every disk fault tested, as for calendars.
   - [x] The engine (`filesync.rs`), with tests at random for two computers.
   - [x] Every stop (365) and every disk fault (221).
-  - [ ] What programs call: conflicts, settling, putting back, stopping, for files in folders.
-  - [ ] Against real Nextcloud.
+  - [x] What programs call: conflicts, settling, putting back, stopping: the same functions as for calendars.
+  - [x] Against real Nextcloud.
 - [ ] 6. Renames and moves on both sides.
 - [ ] 7. Room: the limit for kept versions, a full disk, a full server.
 - [ ] 8. Large files in pieces, which go on where they stopped.

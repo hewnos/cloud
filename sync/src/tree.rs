@@ -110,8 +110,9 @@ const DAMAGED: Error = Error::State("it is damaged");
 
 impl Tree {
     /// Reads the state, or starts one that is written at the first `save`.
-    pub fn load(path: &Path, root: &str) -> Result<Self> {
-        let mut tree = Self { path: path.to_owned(), root: root.to_owned(), nodes: BTreeMap::new(), inside: HashMap::new(), notes: BTreeMap::new(), next: ROOT + 1, waiting: String::new(), lines: 0 };
+    /// Without `root`, the state of whichever folder it is.
+    pub fn load(path: &Path, root: Option<&str>) -> Result<Self> {
+        let mut tree = Self { path: path.to_owned(), root: root.unwrap_or_default().to_owned(), nodes: BTreeMap::new(), inside: HashMap::new(), notes: BTreeMap::new(), next: ROOT + 1, waiting: String::new(), lines: 0 };
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(tree),
@@ -136,9 +137,11 @@ impl Tree {
         if head["version"] != 1 || head["what"] != "hewn-sync files" {
             return Err(Error::State("it is from another version"));
         }
-        if head["root"] != root {
+        let its = head["root"].as_str().ok_or(DAMAGED)?;
+        if root.is_some_and(|root| root != its) {
             return Err(Error::State("it belongs to another folder"));
         }
+        tree.root = its.to_owned();
         for line in good {
             tree.replay(&line).ok_or(DAMAGED)?;
         }
@@ -523,7 +526,7 @@ mod tests {
         }
 
         fn load(&self) -> Result<Tree> {
-            Tree::load(&self.state(), "https://example.com/files/")
+            Tree::load(&self.state(), Some("https://example.com/files/"))
         }
 
         fn at(&self, path: &str) -> PathBuf {
@@ -580,7 +583,7 @@ mod tests {
         tree.set_note("clock", json!([1, 2]));
         tree.save().unwrap();
         assert_eq!(fs::read(room.state()).unwrap(), before);
-        assert!(Tree::load(&room.state(), "https://example.com/other/").is_err());
+        assert!(Tree::load(&room.state(), Some("https://example.com/other/")).is_err());
     }
 
     /// Cut off at every byte: what was saved before is there, and nothing

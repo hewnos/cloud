@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,6 +38,9 @@ struct Data {
     requests_left: Option<u32>,
     /// Saves a file but loses the answer, once.
     loses_answer: bool,
+    /// A plain server: no numbers, and a folder's tag tells only of what is
+    /// directly in it.
+    plain: bool,
     /// Gives no tag for what is sent.
     no_tag: bool,
 }
@@ -55,6 +58,9 @@ impl Data {
             at = split(at).0;
             self.count += 1;
             self.things.insert(at.to_owned(), Thing::Folder(self.count));
+            if self.plain {
+                break;
+            }
         }
     }
 
@@ -152,7 +158,8 @@ fn one(stream: TcpStream, data: &mut Data) {
                     Thing::File(n, contents) => format!("<d:response><d:href>/files/{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"{n}\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", encode(p), contents.len()),
                     Thing::Folder(n) => format!("<d:response><d:href>/files/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>\"{n}\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", encode(p)),
                 };
-                let inside: String = data.things.iter().filter(|(p, _)| **p == path || !p.is_empty() && split(p).0 == path).map(|(p, t)| entry(p, t)).collect();
+                let number = |p: &str| if data.plain { String::new() } else { format!("<o:fileid xmlns:o=\"http://owncloud.org/ns\">{}</o:fileid>", p.len()) };
+                let inside: String = data.things.iter().filter(|(p, _)| **p == path || !p.is_empty() && split(p).0 == path).map(|(p, t)| entry(p, t).replace("</d:prop>", &format!("{}</d:prop>", number(p)))).collect();
                 (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}</d:multistatus>"#, inside.replace("/files//", "/files/")).into_bytes())
             }
             _ => nothing(404),
@@ -264,7 +271,7 @@ impl Computer {
     }
 
     fn status(&self) -> Status {
-        files_status(&self.remote, &self.state()).unwrap()
+        status(&self.state()).unwrap()
     }
 }
 
@@ -916,4 +923,141 @@ fn cut_off_at_every_step() {
 #[ignore = "takes minutes and needs strace"]
 fn every_call_to_the_disk_fails_once() {
     at_every_step(&[("renameat2", "error=EIO"), ("rename", "error=ENOSPC"), ("rename", "error=EXDEV"), ("unlink", "error=EIO"), ("unlinkat", "error=EIO"), ("mkdir", "error=ENOSPC"), ("mkdirat", "error=ENOSPC"), ("fsync", "error=EIO"), ("fsync", "error=ENOSPC"), ("pwrite64", "error=ENOSPC"), ("fchmod", "error=EPERM")]);
+}
+
+#[test]
+fn settling_a_conflict() {
+    for how in [Settle::Mine, Settle::Theirs, Settle::Both] {
+        let (data, a) = start(&["x/a.txt", "y"]);
+        a.sync();
+        a.write("x/a.txt", "mine\r\n");
+        data.lock().unwrap().put("x/a.txt", b"theirs");
+        a.sync();
+        let found = conflicts(&a.state()).unwrap();
+        assert_eq!((found.len(), found[0].file.as_str()), (1, "x/a.txt"));
+        settle(&a.folder(), &a.state(), &found[0], how).unwrap();
+        assert_eq!(conflicts(&a.state()).unwrap(), []);
+        a.sync();
+        quiet(&data, &a);
+        let replaced = a.kept("replaced");
+        match how {
+            Settle::Mine => assert_eq!((a.read("x/a.txt"), replaced["x/a.txt"].as_str()), ("mine\r\n".into(), "theirs")),
+            Settle::Theirs => assert!(a.read("x/a.txt") == "theirs" && walk(&a.base.join("state/files.replaced")).values().flatten().any(|c| c == b"mine\r\n")),
+            Settle::Both => assert_eq!((a.read("x/a.txt"), a.read("x/a-2.txt")), ("theirs".into(), "mine\r\n".into())),
+        }
+        // Nothing empty is left beside the state.
+        assert_eq!(walk(&a.base.join("state/files.conflicts")).len(), 0);
+        // Only a conflict that is really there.
+        assert!(settle(&a.folder(), &a.state(), &found[0], how).is_err());
+    }
+}
+
+/// The folder it was in is gone, and later something else has its name.
+#[test]
+fn removed_files_come_back_where_they_were() {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, a) = start(&["x/y/run.sh", "k1", "k2", "k3", "k4", "k5", "k6"]);
+    a.sync();
+    fs::set_permissions(a.file("x/y/run.sh"), fs::Permissions::from_mode(0o700)).unwrap();
+    let modified = fs::metadata(a.file("x/y/run.sh")).unwrap().modified().unwrap();
+    data.lock().unwrap().remove("x");
+    a.sync();
+    assert!(!a.file("x").exists());
+    let removed = removed_files(&a.state()).unwrap();
+    assert_eq!((removed.len(), removed[0].file.as_str()), (1, "x/y/run.sh"));
+    put_back(&a.folder(), &a.state(), &removed[0]).unwrap();
+    let m = fs::metadata(a.file("x/y/run.sh")).unwrap();
+    assert_eq!((m.permissions().mode() & 0o777, m.modified().unwrap(), removed_files(&a.state()).unwrap().len()), (0o700, modified, 0));
+    assert_eq!(a.sync().sent, ["x/y/run.sh"]);
+    quiet(&data, &a);
+
+    data.lock().unwrap().remove("x");
+    a.sync();
+    a.write("x", "a file now");
+    let removed = removed_files(&a.state()).unwrap();
+    assert_eq!(put_back(&a.folder(), &a.state(), &removed[0]), Err(Error::Disk(ErrorKind::AlreadyExists)));
+    assert_eq!((a.read("x").as_str(), removed_files(&a.state()).unwrap().len()), ("a file now", 1));
+    // A link leads nowhere.
+    let outside = a.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::remove_file(a.file("x")).unwrap();
+    std::os::unix::fs::symlink(&outside, a.file("x")).unwrap();
+    assert!(put_back(&a.folder(), &a.state(), &removed[0]).is_err());
+    assert_eq!(walk(&outside).len(), 0);
+    // Not in another folder either.
+    fs::rename(a.folder(), a.base.join("away")).unwrap();
+    fs::create_dir(a.folder()).unwrap();
+    assert_eq!(put_back(&a.folder(), &a.state(), &removed[0]), Err(Error::OtherFolder));
+}
+
+#[test]
+fn stopping() {
+    for keep in [true, false] {
+        let (data, a) = start(&["a/1", "a/b/2", "a/b/3", "c/4", "5"]);
+        a.sync();
+        a.sync();
+        let before = a.all();
+        a.write("a/1", "edited");
+        a.write("c/new", "never sent");
+        a.write("c/film.part", "half");
+        std::os::unix::fs::symlink("/etc", a.file("link")).unwrap();
+        let left = stop_syncing(&a.folder(), &a.state(), keep).unwrap();
+        assert_eq!(data.lock().unwrap().all().len(), before.len(), "nothing is removed there");
+        assert!(!a.state().exists() && !a.file(".hewn-sync").exists());
+        if keep {
+            assert_eq!((left, a.all().len()), (vec![], before.len() + 2));
+        } else {
+            assert_eq!(left, ["a/1", "c/film.part", "c/new", "link"]);
+            assert_eq!(a.all().into_keys().collect::<Vec<_>>(), ["a", "a/1", "c", "c/film.part", "c/new"]);
+            assert_eq!(a.kept("removed").into_keys().collect::<Vec<_>>(), ["5", "a/b/2", "a/b/3", "c/4"]);
+            delete_copies(&a.state()).unwrap();
+            assert_eq!(removed_files(&a.state()).unwrap(), []);
+        }
+        // A new start takes nothing for removed.
+        fs::remove_file(a.file("link")).unwrap();
+        a.sync();
+        assert_eq!(data.lock().unwrap().all().len(), before.len() + 1);
+    }
+    // Everything goes, and the folder too.
+    let (_data, a) = start(&["a/1", "a/b/2"]);
+    a.sync();
+    a.sync();
+    assert_eq!(stop_syncing(&a.folder(), &a.state(), false).unwrap(), Vec::<String>::new());
+    assert!(!a.folder().exists());
+}
+
+#[test]
+fn stopping_without_the_folder_or_a_good_state() {
+    let (data, a) = start(&["a/1", "2"]);
+    a.sync();
+    a.sync();
+    fs::rename(a.folder(), a.base.join("drive")).unwrap();
+    assert_eq!(stop_syncing(&a.folder(), &a.state(), false), Err(Error::OtherFolder));
+    fs::create_dir(a.folder()).unwrap();
+    a.write("not ours", "x");
+    assert_eq!(stop_syncing(&a.folder(), &a.state(), false), Err(Error::OtherFolder));
+    assert_eq!(a.read("not ours"), "x");
+    fs::remove_dir_all(a.folder()).unwrap();
+    fs::rename(a.base.join("drive"), a.folder()).unwrap();
+    // Damaged in the middle: nothing is taken away.
+    let mut state = fs::read(a.state()).unwrap();
+    let at = state.iter().position(|b| *b == b'\n').unwrap() + 30;
+    state[at] ^= 1;
+    fs::write(a.state(), state).unwrap();
+    assert!(matches!(a.sync_with(Answer::None), Err(Error::State(_))));
+    assert_eq!(stop_syncing(&a.folder(), &a.state(), false).unwrap(), ["2", "a/1"]);
+    a.sync_with(Answer::UseThisFolder).unwrap();
+    quiet(&data, &a);
+}
+
+/// A server whose folders do not tell what changed deep inside them.
+#[test]
+fn a_plain_server() {
+    let (data, a) = start(&["a/b/c/1", "a/b/c/2"]);
+    data.lock().unwrap().plain = true;
+    a.sync();
+    a.sync();
+    data.lock().unwrap().put("a/b/c/1", b"theirs");
+    assert_eq!(a.sync().received, ["a/b/c/1"]);
+    quiet(&data, &a);
 }

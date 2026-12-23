@@ -31,7 +31,7 @@ pub struct Entry {
     pub name: String,
     pub entry_type: EntryType,
     /// Stands for this version. Nextcloud gives a folder a new one when
-    /// anything inside it changes, however deep.
+    /// anything inside it changes, however deep. Other servers do not.
     pub etag: Option<String>,
     /// The server's number for it, which stays when it is renamed or moved.
     pub id: Option<String>,

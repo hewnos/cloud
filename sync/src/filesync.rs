@@ -10,11 +10,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, Mode, OFlags, fadvise, mkdirat, openat, unlinkat};
 use serde_json::{Value, json};
@@ -22,8 +22,9 @@ use sha2::{Digest, Sha256};
 
 use crate::dav::Client;
 use crate::error::{Error, Result, Side};
-use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, rename_new, seconds, sync_folder_entry, write_mark};
-use crate::folder::{Answer, Conflict, KEEP_REMOVED, Problem, ProblemReason, Report, about_one_item, clock_after, collection_id, lock, new_id, server_problem, unusual, within};
+use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, parent, rename_new, seconds, sync_folder_entry, write_mark};
+use crate::folder::{Answer, Conflict, KEEP_REMOVED, LastError, Problem, ProblemReason, Question, Report, Status, StoredProblem, about_one_item, clock_after, collection_id, lock, new_id, remove_own, server_problem, unusual, within};
+use crate::http::Cancel;
 use crate::plan::{Act, Plan, Step, There, Trouble, plan};
 use crate::storage::{Entry, EntryType, Only};
 use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, look_around, passing, usable_here};
@@ -49,7 +50,9 @@ const ROOMS: usize = 100;
 pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, answer: Answer) -> Result<Report> {
     let _lock = lock(state)?;
     let remote = client.below(remote, "")?;
-    let mut tree = Tree::load(state, &remote)?;
+    // Left from a `stop_syncing` cut short: this is a new start.
+    remove_own(&beside(state, "stopping"))?;
+    let mut tree = Tree::load(state, Some(&remote))?;
     let clock = clock_after(pair_of(tree.note("clock")), seconds());
     tree.set_note("clock", json!([clock.0, clock.1]));
     Place::of_files(folder, state, "").forget_old(KEEP_REMOVED, clock.0);
@@ -117,6 +120,53 @@ fn join(folder: &str, name: &str) -> String {
 struct Room {
     folder: OwnedFd,
     place: Place,
+}
+
+/// Opens a folder, name by name and never through a link.
+fn open_room(top: &OwnedFd, state: &Path, path: &str) -> std::io::Result<Room> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut folder = openat(top, ".", flags, Mode::empty())?;
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        folder = openat(&folder, name, flags, Mode::empty())?;
+    }
+    let place = Place::of_files(&path_of(&folder), state, path);
+    Ok(Room { folder, place })
+}
+
+/// Whether this is the mark of the folder of the last time, as it was then.
+/// It is written before the state, so it may be one ahead.
+fn is_the_one(tree: &Tree, mark: Option<&Mark>) -> bool {
+    let known = tree.note("folder");
+    mark.is_some_and(|m| known[0] == m.id.as_str() && known[1].as_u64().is_some_and(|c| m.count == c || m.count == c + 1))
+}
+
+/// After a run that was cut off: puts files that lie between two places
+/// where they belong, in every folder.
+fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel) -> Result<()> {
+    cancel.check()?;
+    let number = path.split('/').filter(|name| !name.is_empty()).try_fold(ROOT, |at, name| tree.find(at, name));
+    let Ok(room) = open_room(top, state, path) else { return Ok(()) };
+    let mut folders = Vec::new();
+    let mut any = false;
+    for entry in fs::read_dir(&room.place.folder).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        any |= name.starts_with(".hewn-sync") && name != ".hewn-sync";
+        if usable_here(&name) && !passing(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            folders.push(name);
+        }
+    }
+    if any {
+        let known: Vec<(&str, Hash, bool)> = number.into_iter().flat_map(|n| tree.inside(n)).filter_map(|(name, n)| if let What::File { hash, seen, .. } = tree.get(n)?.what { Some((name, hash, seen)) } else { None }).collect();
+        room.place.recover(&known)?;
+        room.place.settle_down()?;
+    }
+    drop(room);
+    if path.split('/').count() < MAX_DEPTH {
+        for name in folders {
+            recover(top, state, tree, &join(path, &name), cancel)?;
+        }
+    }
+    Ok(())
 }
 
 /// A file that came and is not in its place yet.
@@ -209,10 +259,7 @@ impl Run<'_> {
         let place = Place::of_files(&path_of(&self.top), self.state, "");
         let mark = place.mark();
         let ours = collection_id(&self.remote);
-        let known = self.tree.note("folder").clone();
-        // The mark is written before the state, so it may be one ahead.
-        let is_it = mark.as_ref().is_some_and(|m| known[0] == m.id.as_str() && known[1].as_u64().is_some_and(|c| m.count == c || m.count == c + 1));
-        let held = if is_it {
+        let held = if is_the_one(&self.tree, mark.as_ref()) {
             place.hold()
         } else {
             if self.tree.len() > 0 && answer != Answer::UseThisFolder && !self.is_all_there()? {
@@ -238,7 +285,7 @@ impl Run<'_> {
             other => other?,
         });
         if self.tree.note("busy") == &Value::Bool(true) {
-            self.recover("")?;
+            recover(&self.top, self.state, &self.tree, "", &self.client.options().cancel)?;
         }
         Ok(())
     }
@@ -256,35 +303,6 @@ impl Run<'_> {
             }
         };
         Ok(here.len() == self.tree.len() && self.tree.iter().all(same))
-    }
-
-    /// After a run that was cut off: puts files that lie between two places
-    /// where they belong, in every folder.
-    fn recover(&mut self, path: &str) -> Result<()> {
-        self.client.options().cancel.check()?;
-        let number = self.number(path);
-        let known: Vec<(String, Hash, bool)> = number.into_iter().flat_map(|n| self.tree.inside(n)).filter_map(|(name, n)| if let What::File { hash, seen, .. } = &self.tree.get(n)?.what { Some((name.to_owned(), *hash, *seen)) } else { None }).collect();
-        let Ok(room) = self.room(path) else { return Ok(()) };
-        let mut folders = Vec::new();
-        let mut any = false;
-        for entry in fs::read_dir(&room.place.folder).into_iter().flatten().flatten() {
-            let Ok(name) = entry.file_name().into_string() else { continue };
-            any |= name.starts_with(".hewn-sync") && name != ".hewn-sync";
-            if usable_here(&name) && !passing(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
-                folders.push(name);
-            }
-        }
-        if any {
-            let known: Vec<(&str, Hash, bool)> = known.iter().map(|(name, hash, seen)| (name.as_str(), *hash, *seen)).collect();
-            room.place.recover(&known)?;
-            room.place.settle_down()?;
-        }
-        if path.split('/').count() < MAX_DEPTH {
-            for name in folders {
-                self.recover(&join(path, &name))?;
-            }
-        }
-        Ok(())
     }
 
     /// The server's folders, as far as their tags are new.
@@ -316,7 +334,9 @@ impl Run<'_> {
                 if entry.entry_type == EntryType::Folder && usable_here(&entry.name) && !entry.encrypted && !passing(&entry.name) {
                     let inner = join(&path, &entry.name);
                     let node = self.number(&inner).and_then(|n| self.tree.get(n));
-                    let same = !whole && matches!(node, Some(Node { what: What::Folder { done: Some(done) }, .. }) if entry.etag.as_ref() == Some(done));
+                    // Only Nextcloud and its like, which number their files,
+                    // give a folder a new tag for a change deep inside it.
+                    let same = !whole && entry.id.is_some() && matches!(node, Some(Node { what: What::Folder { done: Some(done) }, .. }) if entry.etag.as_ref() == Some(done));
                     if inner.split('/').count() > MAX_DEPTH {
                         there.failed.insert(inner);
                     } else if !same {
@@ -509,16 +529,10 @@ impl Run<'_> {
         path.split('/').filter(|name| !name.is_empty()).try_fold(ROOT, |at, name| self.tree.find(at, name))
     }
 
-    /// Opens a folder, name by name and never through a link.
     fn room(&mut self, path: &str) -> std::io::Result<&Room> {
         if !self.rooms.contains_key(path) {
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let mut folder = openat(&self.top, ".", flags, Mode::empty())?;
-            for name in path.split('/').filter(|name| !name.is_empty()) {
-                folder = openat(&folder, name, flags, Mode::empty())?;
-            }
-            let place = Place::of_files(&path_of(&folder), self.state, path);
-            self.rooms.insert(path.to_owned(), Room { folder, place });
+            let room = open_room(&self.top, self.state, path)?;
+            self.rooms.insert(path.to_owned(), room);
         }
         Ok(&self.rooms[path])
     }
@@ -843,14 +857,10 @@ impl Run<'_> {
         self.flush()?;
         self.forget_room(&step.path)?;
         let (folder, name) = split(&step.path);
-        let (stem, end) = match name.rsplit_once('.') {
-            Some((stem, end)) if !stem.is_empty() => (stem, format!(".{end}")),
-            _ => (name, String::new()),
-        };
         let moved = self.room(folder).and_then(|room| {
             let base = &room.place.folder;
-            for n in 2..10_000 {
-                match rename_new(&base.join(name), &base.join(format!("{stem}-{n}{end}"))) {
+            for other in other_names(name) {
+                match rename_new(&base.join(name), &base.join(other)) {
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                     Ok(()) => return sync_folder_entry(base),
                     Err(e) => return Err(e),
@@ -922,21 +932,177 @@ impl Write for Counted<'_> {
     }
 }
 
-/// What a program can show about a synced folder without asking the server;
-/// as [`status`](crate::status), for [`sync_files`].
-pub fn files_status(remote: &str, state: &Path) -> Result<crate::Status> {
-    let tree = Tree::load(state, remote)?;
+/// Whether a state file is of a folder with files, and not of a collection.
+pub(crate) fn is_state(state: &Path) -> bool {
+    let mut start = Vec::new();
+    let _ = File::open(state).and_then(|f| f.take(200).read_to_end(&mut start));
+    String::from_utf8_lossy(&start).lines().next().is_some_and(|line| line.contains("\"what\":\"hewn-sync files\""))
+}
+
+pub(crate) fn status(state: &Path) -> Result<Status> {
+    let tree = Tree::load(state, None)?;
     let time = |v: &Value| v.as_u64().and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let number = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
     let error = tree.note("last_error");
     let asked = tree.note("question");
-    Ok(crate::Status {
+    Ok(Status {
         items: tree.iter().filter(|(_, node)| matches!(node.what, What::File { .. })).count(),
         last_success: time(tree.note("last_success")),
-        last_error: time(&error[1]).map(|at: SystemTime| crate::LastError { code: text(&error[0]), at }),
-        question: asked.is_object().then(|| crate::Question { side: if asked["side"] == "there" { Side::Server } else { Side::ThisComputer }, removed: number(&asked["removed"]), total: number(&asked["total"]) }),
-        problems: tree.note("problems").as_array().into_iter().flatten().map(|p| crate::StoredProblem { file: text(&p[0]), code: text(&p[1]) }).collect(),
+        last_error: time(&error[1]).map(|at| LastError { code: text(&error[0]), at }),
+        question: asked.is_object().then(|| Question { side: if asked["side"] == "there" { Side::Server } else { Side::ThisComputer }, removed: number(&asked["removed"]), total: number(&asked["total"]) }),
+        problems: tree.note("problems").as_array().into_iter().flatten().map(|p| StoredProblem { file: text(&p[0]), code: text(&p[1]) }).collect(),
         copies_dropped: time(tree.note("copies_dropped")),
     })
+}
+
+/// The folder and what is known of it, if it is the one of the last sync.
+fn the_folder(folder: &Path, state: &Path) -> Result<(OwnedFd, Tree)> {
+    let tree = Tree::load(state, None)?;
+    let top = open_top(folder, &tree)?;
+    let mark = Place::of_files(&path_of(&top), state, "").mark();
+    if is_the_one(&tree, mark.as_ref()) { Ok((top, tree)) } else { Err(Error::OtherFolder) }
+}
+
+/// Opens the folder a file belongs in, and makes it if it is gone.
+fn room_for(top: &OwnedFd, state: &Path, path: &str) -> Result<Room> {
+    // Something else than a folder may be there.
+    let open = |path: &str| open_room(top, state, path).map_err(|e| if e.kind() == ErrorKind::NotADirectory || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) { Error::Disk(ErrorKind::AlreadyExists) } else { e.into() });
+    let mut at = String::new();
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        let around = open(&at)?;
+        match mkdirat(&around.folder, name, Mode::from_raw_mode(0o777)) {
+            Err(e) if e != rustix::io::Errno::EXIST => return Err(std::io::Error::from(e).into()),
+            _ => sync_folder_entry(&around.place.folder)?,
+        }
+        at = join(&at, name);
+    }
+    open(path)
+}
+
+/// Names for something whose own is taken: with a number before the ending.
+fn other_names(name: &str) -> impl Iterator<Item = String> {
+    let (stem, end) = match name.rsplit_once('.') {
+        Some((stem, end)) if !stem.is_empty() => (stem.to_owned(), format!(".{end}")),
+        _ => (name.to_owned(), String::new()),
+    };
+    (2..10_000).map(move |n| format!("{stem}-{n}{end}"))
+}
+
+/// Puts a kept copy where it was, or beside what is there now.
+pub(crate) fn put_beside(folder: &Path, state: &Path, file: &str, copy: &Path) -> Result<()> {
+    let (top, _) = the_folder(folder, state)?;
+    let (around, name) = split(file);
+    let room = room_for(&top, state, around)?;
+    let free = |name: &String| room.place.folder.join(name).symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let name = std::iter::once(name.to_owned()).chain(other_names(name)).find(free).ok_or(Error::Disk(ErrorKind::AlreadyExists))?;
+    // A file made there in this moment becomes a conflict of its own.
+    match room.place.put(&name, Fill::File(copy), &[], true)? {
+        Put::NotAFile => Err(Error::Disk(ErrorKind::AlreadyExists)),
+        Put::Done | Put::Kept(_) => Ok(room.place.settle_down()?),
+    }
+}
+
+/// Puts this computer's version of a conflict in the file's place.
+pub(crate) fn put_over(folder: &Path, state: &Path, conflict: &Conflict) -> Result<()> {
+    let (top, tree) = the_folder(folder, state)?;
+    let (around, name) = split(&conflict.file);
+    let room = room_for(&top, state, around)?;
+    let known = conflict.file.split('/').try_fold(ROOT, |at, name| tree.find(at, name)).and_then(|n| tree.get(n));
+    // What the last sync left there is no edit.
+    let synced: Vec<Hash> = known.and_then(|n| if let What::File { hash, seen: true, .. } = n.what { Some(hash) } else { None }).into_iter().collect();
+    match room.place.put(name, Fill::File(&conflict.copy), &synced, true)? {
+        Put::NotAFile => Err(Error::Disk(ErrorKind::AlreadyExists)),
+        Put::Done | Put::Kept(_) => Ok(room.place.settle_down()?),
+    }
+}
+
+/// Moves the copy of a conflict to the replaced files.
+pub(crate) fn set_aside(state: &Path, conflict: &Conflict) -> Result<()> {
+    let (around, name) = split(&conflict.file);
+    let place = Place::of_files(parent(state), state, around);
+    place.set_aside(&conflict.copy, name)?;
+    Ok(place.settle_down()?)
+}
+
+/// See [`stop_syncing`](crate::stop_syncing).
+pub(crate) fn stop(folder: &Path, state: &Path, stopping: &Path, keep_files: bool) -> Result<Vec<String>> {
+    let now = if state.exists() { state } else { stopping };
+    let tree = Tree::load(now, None);
+    let top = File::options().read(true).custom_flags(OFlags::DIRECTORY.bits() as i32).open(folder).map(OwnedFd::from);
+    let ours = match (&tree, &top) {
+        (Ok(tree), Ok(top)) => is_the_one(tree, Place::of_files(&path_of(top), state, "").mark().as_ref()),
+        _ => false,
+    };
+    // With a damaged state no file is taken away: it names none.
+    if !keep_files && !ours && tree.is_ok() {
+        return Err(Error::OtherFolder);
+    }
+    if now == state {
+        fs::rename(state, stopping)?;
+        sync_folder_entry(parent(state))?;
+    }
+    let mut left = Vec::new();
+    if let (Ok(tree), Ok(top), true) = (&tree, &top, ours) {
+        recover(top, state, tree, "", &Cancel::default())?;
+        if !keep_files {
+            take_all_away(top, state, tree)?;
+            left = files_left(&path_of(top));
+        }
+        Place::of_files(&path_of(top), state, "").unmark();
+        if !keep_files {
+            // Goes only when nothing else is in it.
+            let _ = fs::remove_dir(folder);
+        }
+    } else if let (false, Ok(top)) = (keep_files, &top) {
+        left = files_left(&path_of(top));
+    }
+    remove_own(stopping)?;
+    left.sort();
+    Ok(left)
+}
+
+fn take_all_away(top: &OwnedFd, state: &Path, tree: &Tree) -> Result<()> {
+    // The server may have lost these.
+    let doubtful: HashSet<u64> = ["remove", "restore"].iter().flat_map(|what| tree.note(what).as_array().cloned().unwrap_or_default()).chain(tree.note("question")["items"].as_array().cloned().unwrap_or_default()).filter_map(|n| n.as_u64()).collect();
+    let mut folders: Vec<(u64, String)> = tree.iter().filter(|(_, node)| matches!(node.what, What::Folder { .. })).filter_map(|(number, _)| Some((number, tree.names(number)?.join("/")))).collect();
+    folders.push((ROOT, String::new()));
+    // Those inside others first.
+    folders.sort_by_key(|(_, path)| std::cmp::Reverse(if path.is_empty() { 0 } else { path.split('/').count() }));
+    for (number, path) in &folders {
+        let Ok(room) = open_room(top, state, path) else { continue };
+        for (name, file) in tree.inside(*number) {
+            if let Some(Node { what: What::File { hash, seen: true, .. }, .. }) = tree.get(file)
+                && !doubtful.contains(&file)
+            {
+                // Whatever does not go is in the list of what is left.
+                let _ = room.place.take_away(name, hash);
+            }
+        }
+        room.place.settle_down()?;
+    }
+    for (_, path) in folders.iter().filter(|(_, path)| !path.is_empty()) {
+        let (around, name) = split(path);
+        if let Ok(room) = open_room(top, state, around) {
+            let _ = unlinkat(&room.folder, name, AtFlags::REMOVEDIR);
+        }
+    }
+    Ok(())
+}
+
+/// The paths of all files in a folder but the mark, never through a link.
+fn files_left(top: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut open = vec![(top.to_owned(), String::new())];
+    while let Some((folder, path)) = open.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let inner = join(&path, &entry.file_name().to_string_lossy());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                open.push((entry.path(), inner));
+            } else if inner != ".hewn-sync" {
+                found.push(inner);
+            }
+        }
+    }
+    found
 }

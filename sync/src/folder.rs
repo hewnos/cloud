@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
+use crate::filesync;
 use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Ready, Taken, beside, hash, hex, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
 use crate::shape::Shape;
 
@@ -141,7 +142,7 @@ pub enum Settle {
     Mine,
     /// The version in the folder stays; the copy goes to the replaced files.
     Theirs,
-    /// The copy becomes an item of its own.
+    /// The copy becomes an item of its own, or a file with another name.
     Both,
 }
 
@@ -344,6 +345,9 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
 /// What is known about a collection from its state file. The server is not
 /// asked, and a sync may be running.
 pub fn status(state: &Path) -> Result<Status> {
+    if filesync::is_state(state) {
+        return filesync::status(state);
+    }
     let state = State::load(state, None)?;
     let time = |s: u64| UNIX_EPOCH.checked_add(Duration::from_secs(s)).unwrap_or(UNIX_EPOCH);
     Ok(Status {
@@ -360,19 +364,43 @@ pub fn status(state: &Path) -> Result<Status> {
 pub fn conflicts(state: &Path) -> Result<Vec<Conflict>> {
     let mut found = Vec::new();
     for (_, group) in entries(&beside(state, "conflicts"))? {
-        if group.is_dir() {
-            for (file, copy) in entries(&group)? {
-                if !file.starts_with('.') {
-                    found.push(Conflict { file, copy });
-                }
-            }
-        }
+        found.extend(kept_in(&group)?.into_iter().map(|(file, copy)| Conflict { file, copy }));
     }
     found.sort_by(|a, b| (&a.file, &a.copy).cmp(&(&b.file, &b.copy)));
     Ok(found)
 }
 
-fn entries(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// What is kept in one group, with its path in the folder it is from.
+fn kept_in(group: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut open = vec![(String::new(), group.to_owned())];
+    while let Some((path, folder)) = open.pop() {
+        for (name, place) in entries(&folder)? {
+            let path = format!("{path}{name}");
+            match place.symlink_metadata() {
+                Ok(m) if m.is_dir() => open.push((format!("{path}/"), place)),
+                // Half a copy, from one that was cut off.
+                Ok(m) if m.is_file() && !name.starts_with(".hewn-sync") => found.push((path, place)),
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Removes a kept copy, if it is still there, and the folders that are empty
+/// then.
+pub(crate) fn drop_copy(copy: &Path, state: &Path) -> Result<()> {
+    remove_own(copy)?;
+    for folder in copy.ancestors().skip(1).take_while(|f| parent(state) != *f) {
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn entries(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
     match fs::read_dir(folder) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
@@ -406,11 +434,7 @@ fn dated(base: &Path) -> Result<Vec<RemovedFile>> {
     let mut found = Vec::new();
     for (name, group) in entries(base)? {
         let Some(at) = removed_at(&name).and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s))) else { continue };
-        for (file, copy) in entries(&group)? {
-            if !file.starts_with('.') {
-                found.push(RemovedFile { file, copy, at });
-            }
-        }
+        found.extend(kept_in(&group)?.into_iter().map(|(file, copy)| RemovedFile { file, copy, at }));
     }
     found.sort_by(|a, b| (b.at, &a.copy).cmp(&(a.at, &b.copy)));
     Ok(found)
@@ -445,11 +469,15 @@ fn uid_of(data: &[u8]) -> Option<String> {
 }
 
 /// Puts a removed file back into the folder. The next sync sends it to the
-/// server as a new item. If its name is taken by now, it gets another.
+/// server as a new one. If its name is taken by now, it gets another.
 pub fn put_back(folder: &Path, state: &Path, removed: &RemovedFile) -> Result<()> {
     let _lock = lock(state)?;
     if !removed_files(state)?.contains(removed) {
         return Err(Error::Disk(ErrorKind::NotFound));
+    }
+    if filesync::is_state(state) {
+        filesync::put_beside(folder, state, &removed.file, &removed.copy)?;
+        return drop_copy(&removed.copy, state);
     }
     let place = Place::new(folder, state, 0);
     if !State::load(state, None)?.is_folder(place.mark().as_ref()) {
@@ -460,11 +488,7 @@ pub fn put_back(folder: &Path, state: &Path, removed: &RemovedFile) -> Result<()
         return Err(Error::Disk(ErrorKind::AlreadyExists));
     }
     place.settle_down()?;
-    fs::remove_file(&removed.copy)?;
-    if let Some(group) = removed.copy.parent() {
-        let _ = fs::remove_dir(group);
-    }
-    Ok(())
+    drop_copy(&removed.copy, state)
 }
 
 /// Settles one conflict in the folder. The next sync tells the server.
@@ -473,6 +497,14 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
     // Only a conflict that is really there, so that no other path is used.
     if !conflicts(state)?.contains(conflict) {
         return Err(Error::Disk(ErrorKind::NotFound));
+    }
+    if filesync::is_state(state) {
+        match how {
+            Settle::Theirs => filesync::set_aside(state, conflict)?,
+            Settle::Mine => filesync::put_over(folder, state, conflict)?,
+            Settle::Both => filesync::put_beside(folder, state, &conflict.file, &conflict.copy)?,
+        }
+        return drop_copy(&conflict.copy, state);
     }
     let place = Place::new(folder, state, 8 << 20);
     let known = State::load(state, None)?;
@@ -513,11 +545,7 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
         return Err(Error::Disk(ErrorKind::AlreadyExists));
     }
     place.settle_down()?;
-    remove_own(&conflict.copy)?;
-    if let Some(group) = conflict.copy.parent() {
-        let _ = fs::remove_dir(group);
-    }
-    Ok(())
+    drop_copy(&conflict.copy, state)
 }
 
 /// The file an item has now: it may have been renamed since the last sync.
@@ -531,7 +559,8 @@ fn file_of(place: &Place, item: &Known, uid: Option<&str>) -> Result<String> {
     Ok(names.find(|n| has(n)).unwrap_or_else(|| item.file.clone()))
 }
 
-/// Takes a collection out of sync. The server keeps everything. With
+/// Takes a collection, or a folder of files, out of sync. The server keeps
+/// everything. With
 /// `keep_files` the folder stays as it is. Without, the files are moved to
 /// the removed files ([`removed_files`]), except those the server does not
 /// have like this: edited, never sent, not readable, or gone on the server.
@@ -548,6 +577,9 @@ fn file_of(place: &Place, item: &Known, uid: Option<&str>) -> Result<String> {
 pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec<String>> {
     let _lock = lock(state)?;
     let stopping = beside(state, "stopping");
+    if filesync::is_state(if state.exists() { state } else { &stopping }) {
+        return filesync::stop(folder, state, &stopping, keep_files);
+    }
     let place = Place::new(folder, state, 0);
     // With a damaged state no file is taken away, and no mark.
     let before = State::load(if state.exists() { state } else { &stopping }, None).ok();
@@ -603,7 +635,7 @@ pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec
     Ok(left.into_iter().collect())
 }
 
-fn remove_own(path: &Path) -> Result<()> {
+pub(crate) fn remove_own(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
