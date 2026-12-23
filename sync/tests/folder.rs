@@ -3568,3 +3568,21 @@ fn r5_the_copy_not_wanted_is_kept_for_a_while() {
     assert_eq!((a.copies().len(), a.text("e0.ics")), (0, event("e0", "theirs")));
     assert!(replaced_files(&a.state()).unwrap().iter().any(|r| r.file == "e0.ics" && fs::read_to_string(&r.copy).unwrap() == event("e0", "mine")));
 }
+
+/// Two people with one file name, one of them without a UID, never meet in
+/// a conflict: both stay.
+#[test]
+fn r5_two_people_are_no_conflict() {
+    for (here, there) in [(None, Some("z")), (Some("a"), None), (Some("a"), Some("z"))] {
+        let (data, a) = contacts();
+        a.sync();
+        a.write("contact.vcf", &card(here, "Anna"));
+        data.lock().unwrap().put("contact.vcf", &card(there, "Zoe"));
+        let report = a.sync();
+        assert_eq!((report.conflicts, report.problems), (vec![], vec![]));
+        let mut files: Vec<String> = a.files().into_values().collect();
+        files.sort_by_key(|t| t.contains("Zoe"));
+        assert_eq!((files, data.lock().unwrap().items.len()), (vec![card(here, "Anna"), card(there, "Zoe")], 2));
+        assert_eq!(a.sync(), nothing());
+    }
+}
