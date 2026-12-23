@@ -104,8 +104,7 @@ fn answers_have_a_limit() {
 #[test]
 fn a_list_that_never_ends_is_left() {
     let (address, _) = server(|_| list("<d:response><d:href>/cal/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response><d:sync-token>same</d:sync-token>"));
-    let changes = client(&address, options()).changes(&calendar(&address), Some("same"));
-    assert!(changes.is_ok_and(|c| matches!(c, Changes::Everything { items, token: None, .. } if items.is_empty())));
+    assert_eq!(client(&address, options()).changes(&calendar(&address), Some("same")).unwrap_err(), Error::TooLarge);
 }
 
 #[test]

@@ -11,11 +11,16 @@
 //! - Changed on both sides: the server's version stays in the folder and
 //!   this computer's is kept as a copy beside the state file.
 //! - Before many items would be removed: nothing is done, and the caller
-//!   asks the person.
+//!   asks the person. What is removed here is kept for some weeks.
+//! - The folder must be the one from the last time, by its mark. Any other
+//!   is never taken for a folder in which things were changed or removed.
+//!
+//! What is decided or not yet certain is noted with each item, not with the
+//! run, so that a run cut short or a single failure loses none of it.
 //!
 //! Work that touches the person's files goes through [`crate::files`].
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::OpenOptionsExt;
@@ -27,7 +32,8 @@ use serde_json::{Value, json};
 use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
-use crate::files::{Fill, Hash, Look, Place, Put, Taken, beside, hash, hex, private_folder, replace_own, sync_folder_entry};
+use crate::files::{Fill, Hash, Look, Mark, Place, Put, Taken, beside, hash, hex, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
+use crate::shape::{Shape, loses_lines};
 
 /// The state is saved after this many items, so that a sync cut short does
 /// not start from nothing.
@@ -40,21 +46,32 @@ const MANY: usize = 50;
 /// Problems kept in the state for `status`.
 const MAX_PROBLEMS: usize = 100;
 
-/// An answer to [`Error::ManyRemovals`]. It is remembered until the sync it
-/// was meant for is complete; when both sides have a question, they are
-/// asked and answered one after the other.
+/// Files removed here stay in a folder beside the state for this long.
+const KEEP_REMOVED: u64 = 30 * 24 * 60 * 60;
+/// How often the whole list is read although the server gives changes: some
+/// changes are never named, as after a server was restored from a backup.
+const WHOLE_LIST: u64 = 7 * 24 * 60 * 60;
+
+/// The person's answer to a question of an earlier sync. It is noted with
+/// each item it is about and needs to be given only once. When both sides
+/// have a question, they come one after the other.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Removals {
+pub enum Answer {
     /// Nothing to answer. If there is a question, the sync stops with
-    /// [`Error::ManyRemovals`] before anything is done.
+    /// [`Error::ManyRemovals`] or [`Error::OtherFolder`] before anything is
+    /// done.
     #[default]
-    Ask,
-    /// The person agreed that this many are removed on this side. If it
-    /// would be more by now, the question comes again.
-    Agreed { side: Side, count: usize },
-    /// Remove nothing on this side: put the items back on the other, where
-    /// they are gone.
+    None,
+    /// To `ManyRemovals`: remove the items the question was about on this
+    /// side. It does not cover others that are missing by now.
+    Remove { side: Side },
+    /// To `ManyRemovals`: remove nothing on this side. The items are put
+    /// back on the other, where they are gone, however many runs it takes.
     Restore { side: Side },
+    /// To `OtherFolder`: sync this folder from now on. Nothing is removed on
+    /// either side. Where a file and its item differ, the server's version
+    /// stays and the file's is kept as a conflict.
+    UseThisFolder,
 }
 
 /// What a program can show about a collection without asking the server.
@@ -66,7 +83,8 @@ pub struct Status {
     pub last_success: Option<SystemTime>,
     /// Why the last sync failed; `None` when it came to its end.
     pub last_error: Option<LastError>,
-    /// The question that waits for an answer; see [`Removals`].
+    /// The question that waits for an answer; see [`Answer`]. For
+    /// `OtherFolder` look at `last_error`.
     pub question: Option<Question>,
     /// Items the last sync left out, a hundred at most.
     pub problems: Vec<StoredProblem>,
@@ -148,13 +166,20 @@ pub enum ProblemReason {
     NotAnItem,
     /// Larger than `Options::max_item`.
     TooLarge,
+    /// Several contacts or appointments in one file. A server would keep
+    /// the first only, so each needs a file of its own.
+    SeveralItems,
+    /// The server gives no versions of its items, so changing one could
+    /// overwrite someone else's change.
+    NoVersions,
     /// A folder, a link or something else has the item's name.
     NotAFile,
     /// The name cannot be used.
     UnusableName,
     /// The file changed while the sync ran.
     ChangedMeanwhile,
-    /// The server has the item in its list but does not give it out.
+    /// The server has the item in its list but does not give it out, or said
+    /// that it took it and did not keep it.
     NotDelivered,
     /// The file could not be read or written.
     Disk(ErrorKind),
@@ -170,6 +195,8 @@ impl ProblemReason {
             Self::ReadOnly => "read-only",
             Self::NotAnItem => "not-an-item",
             Self::TooLarge => "too-large",
+            Self::SeveralItems => "several-items",
+            Self::NoVersions => "no-versions",
             Self::NotAFile => "not-a-file",
             Self::UnusableName => "unusable-name",
             Self::ChangedMeanwhile => "changed-meanwhile",
@@ -184,26 +211,31 @@ impl ProblemReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Known {
     file: String,
-    /// Empty when the version on the server is not known for certain; the
-    /// item then counts as changed there.
+    /// Empty when the server gives none, or gave none when it was sent.
     etag: String,
     hash: Hash,
+    uid: Option<String>,
+    /// The server was seen to have it, not only said that it took it.
+    seen: bool,
+    decided: Option<Decided>,
 }
 
-/// What is remembered about removals on one side.
+/// What the person wants for an item that is missing on one side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decided {
+    /// Remove it on this side too.
+    Remove(Side),
+    /// Put it back.
+    Restore,
+}
+
+/// Removals on one side that nobody was asked about.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Removed {
     since: u64,
     /// Items at the start of the window.
     of: usize,
     count: usize,
-    answer: Option<Answer>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    Agreed(usize),
-    Restore,
 }
 
 struct State {
@@ -212,10 +244,14 @@ struct State {
     token: Option<String>,
     /// By the item's name on the server.
     items: BTreeMap<String, Known>,
-    /// Seconds since 1970.
+    /// The mark of the folder: its number, and how many syncs changed it.
+    folder: Option<(String, u64)>,
+    /// Seconds since 1970, as all times here.
     last_success: Option<u64>,
+    last_whole_list: u64,
     last_error: Option<(String, u64)>,
-    question: Option<Question>,
+    /// With the names of the items it is about.
+    question: Option<(Question, Vec<String>)>,
     problems: Vec<StoredProblem>,
     here: Removed,
     server: Removed,
@@ -227,14 +263,16 @@ struct State {
 ///
 /// An error stops the sync part way. Nothing is lost then, and the next run
 /// goes on from there.
-pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, state: &Path, removals: Removals) -> Result<Report> {
+pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, state: &Path, answer: Answer) -> Result<Report> {
     let _lock = lock(state)?;
     // Left from a `stop_syncing` cut short: this is a new start.
     remove_own(&beside(state, "stopping"))?;
-    let place = Place::new(folder, beside(state, "conflicts"), client.options().max_item);
+    let place = Place::new(folder, state, client.options().max_item);
+    place.forget_removed(KEEP_REMOVED);
     let state = State::load(state, Some(&collection.url))?;
-    let mut run = Run { client, collection, place, state, report: Report::default(), all_done: true, unsaved: 0, unknown: BTreeMap::new(), no_room: false };
-    let result = run.go(removals);
+    let files = Names::of(state.items.values().map(|k| k.file.as_str()));
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), all_done: true, unsaved: 0, unknown: BTreeMap::new(), no_room: false, edited: Vec::new(), just_sent: HashMap::new() };
+    let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
     // What was done so far is kept, whatever stopped the rest.
@@ -242,9 +280,6 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
         Ok(()) => (run.state.last_success, run.state.last_error, run.state.question) = (Some(now), None, None),
         Err(e) => {
             run.state.last_error = Some((e.code().to_owned(), now));
-            if let Error::ManyRemovals { side, removed, total } = *e {
-                run.state.question = Some(Question { side, removed, total });
-            }
         }
     }
     let saved = run.save();
@@ -260,7 +295,7 @@ pub fn status(state: &Path) -> Result<Status> {
         items: state.items.len(),
         last_success: state.last_success.map(time),
         last_error: state.last_error.map(|(code, at)| LastError { code, at: time(at) }),
-        question: state.question,
+        question: state.question.map(|q| q.0),
         problems: state.problems,
     })
 }
@@ -289,6 +324,55 @@ fn entries(folder: &Path) -> Result<Vec<(String, PathBuf)>> {
     }
 }
 
+/// A file that was removed because its item was gone on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedFile {
+    pub file: String,
+    pub copy: PathBuf,
+    pub at: SystemTime,
+}
+
+/// The files that syncs removed here in the last thirty days, the latest
+/// first.
+pub fn removed_files(state: &Path) -> Result<Vec<RemovedFile>> {
+    let mut found = Vec::new();
+    for (name, group) in entries(&beside(state, "removed"))? {
+        let Some(at) = removed_at(&name).and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s))) else { continue };
+        for (file, copy) in entries(&group)? {
+            if !file.starts_with('.') {
+                found.push(RemovedFile { file, copy, at });
+            }
+        }
+    }
+    found.sort_by(|a, b| (b.at, &a.copy).cmp(&(a.at, &b.copy)));
+    Ok(found)
+}
+
+/// Puts a removed file back into the folder. The next sync sends it to the
+/// server as a new item. If its name is taken by now, it gets another.
+pub fn put_back(folder: &Path, state: &Path, removed: &RemovedFile) -> Result<()> {
+    let _lock = lock(state)?;
+    if !removed_files(state)?.contains(removed) {
+        return Err(Error::Disk(ErrorKind::NotFound));
+    }
+    let place = Place::new(folder, state, 0);
+    if !State::load(state, None)?.is_folder(place.mark().as_ref()) {
+        return Err(Error::OtherFolder);
+    }
+    let path = Path::new(&removed.file);
+    let part = |p: Option<&std::ffi::OsStr>| p.and_then(|p| p.to_str()).unwrap_or_default().to_owned();
+    let (stem, extension) = (part(path.file_stem()), part(path.extension()));
+    let free = |name: &String| folder.join(name).symlink_metadata().is_err();
+    let name = std::iter::once(removed.file.clone()).chain((2..).map(|n| format!("{}-{n}.{extension}", safe(&stem)))).find(free).expect("some number is free");
+    place.put(&name, Fill::File(&removed.copy), &[])?;
+    place.settle_down()?;
+    fs::remove_file(&removed.copy)?;
+    if let Some(group) = removed.copy.parent() {
+        let _ = fs::remove_dir(group);
+    }
+    Ok(())
+}
+
 /// Settles one conflict in the folder. The next sync tells the server.
 pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> Result<()> {
     let _lock = lock(state)?;
@@ -296,12 +380,16 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
     if !conflicts(state)?.contains(conflict) {
         return Err(Error::Disk(ErrorKind::NotFound));
     }
-    let place = Place::new(folder, beside(state, "conflicts"), 0);
+    let place = Place::new(folder, state, 0);
+    let known = State::load(state, None)?;
+    if how != Settle::Theirs && !known.is_folder(place.mark().as_ref()) {
+        return Err(Error::OtherFolder);
+    }
     let done = match how {
         Settle::Theirs => Put::Done,
         Settle::Mine => {
             // What the last sync left there is on the server.
-            let known: Vec<Hash> = State::load(state, None)?.items.values().filter(|k| k.file == conflict.file).map(|k| k.hash).collect();
+            let known: Vec<Hash> = known.items.values().filter(|k| k.file == conflict.file).map(|k| k.hash).collect();
             place.put(&conflict.file, Fill::File(&conflict.copy), &known)?
         }
         Settle::Both => {
@@ -326,30 +414,40 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
 /// Takes a collection out of sync. The server keeps everything. With
 /// `keep_files` the folder stays as it is. Without, the files are removed,
 /// except those the server does not have like this: edited, never sent, or
-/// not readable. Their names are returned. Copies of open conflicts stay in
-/// any case.
+/// not readable. Their names are returned. If the folder is not there, that
+/// is `OtherFolder`; stop with `keep_files` then.
+///
+/// Copies of open conflicts stay in any case, and so do the files syncs
+/// removed ([`removed_files`]). They are in folders beside the state; delete
+/// those when the person wants nothing kept.
 ///
 /// From the first moment on, a later sync starts anew and does not take
 /// files removed here for removed items, even if this is cut short.
 pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec<String>> {
     let _lock = lock(state)?;
     let stopping = beside(state, "stopping");
+    let place = Place::new(folder, state, 0);
+    // With a damaged state no file is touched, and no mark.
+    let before = State::load(if state.exists() { state } else { &stopping }, None).ok();
+    let ours = before.as_ref().is_some_and(|k| k.is_folder(place.mark().as_ref()));
+    if !keep_files && !ours && before.is_some_and(|k| k.folder.is_some()) {
+        return Err(Error::OtherFolder);
+    }
     match fs::rename(state, &stopping) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         other => {
             other?;
-            sync_folder_entry(state.parent().unwrap_or(Path::new(".")))?;
+            sync_folder_entry(parent(state))?;
         }
     }
-    let place = Place::new(folder, beside(state, "conflicts"), 0);
     let mut left = BTreeSet::new();
     // A damaged state names no files: then all of them stay.
     let known = State::load(&stopping, None).map(|s| s.items).unwrap_or_default();
     let extensions: HashSet<String> = known.values().filter_map(|k| Some(Path::new(&k.file).extension()?.to_str()?.to_owned())).chain(["ics".into(), "vcf".into()]).collect();
     if !keep_files {
-        let _ = place.recover(&known.values().map(|k| k.hash).collect(), "ics");
+        let _ = place.recover(&known.values().map(|k| (k.file.as_str(), k.hash)).collect::<Vec<_>>(), "ics");
         for known in known.values() {
-            if !matches!(place.take_away(&known.file, &known.hash), Ok(Taken::Done)) {
+            if !known.seen || !matches!(place.take_away(&known.file, &known.hash, false), Ok(Taken::Done)) {
                 left.insert(known.file.clone());
             }
         }
@@ -360,7 +458,13 @@ pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec
                 left.insert(name);
             }
         }
+    }
+    if ours {
         place.unmark();
+    }
+    if !keep_files {
+        // Goes only when nothing else is in it.
+        let _ = fs::remove_dir(folder);
     }
     let _ = fs::remove_dir(&place.conflicts);
     remove_own(&stopping)?;
@@ -377,17 +481,13 @@ fn remove_own(path: &Path) -> Result<()> {
 /// One sync, or one change to the state, at a time. The empty lock file
 /// stays: removing it would let two programs hold "the" lock.
 fn lock(state: &Path) -> Result<File> {
-    private_folder(state.parent().ok_or(Error::State("it has no folder"))?)?;
+    private_folder(parent(state))?;
     let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(beside(state, "lock"))?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(fs::TryLockError::WouldBlock) => Err(Error::AlreadyRunning),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
-}
-
-fn seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// The item with another UID, everywhere it is named (an appointment that
@@ -434,6 +534,52 @@ struct Step {
     here: Here,
 }
 
+/// A file in the folder.
+struct Content {
+    hash: Hash,
+    uid: Option<String>,
+}
+
+type Files = BTreeMap<String, std::result::Result<Content, ProblemReason>>;
+
+/// File names in use, also compared without case, for folders copied to
+/// other systems.
+#[derive(Default)]
+struct Names {
+    exact: HashSet<String>,
+    lower: HashMap<String, usize>,
+}
+
+impl Names {
+    fn of<'a>(names: impl Iterator<Item = &'a str>) -> Self {
+        let mut all = Self::default();
+        names.for_each(|n| all.add(n));
+        all
+    }
+
+    fn add(&mut self, name: &str) {
+        if self.exact.insert(name.to_owned()) {
+            *self.lower.entry(name.to_ascii_lowercase()).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        if self.exact.remove(name)
+            && let Some(n) = self.lower.get_mut(&name.to_ascii_lowercase())
+        {
+            *n -= 1;
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.exact.contains(name)
+    }
+
+    fn has_like(&self, name: &str) -> bool {
+        self.lower.get(&name.to_ascii_lowercase()).is_some_and(|n| *n > 0)
+    }
+}
+
 struct Listing {
     there: BTreeMap<String, There>,
     token: Option<String>,
@@ -458,24 +604,30 @@ struct Run<'a> {
     unknown: BTreeMap<String, String>,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
+    /// Names of files the state knows.
+    files: Names,
+    /// Items with an edit here whose version on the server turned out to be
+    /// the known one after all: the edit is still to be sent.
+    edited: Vec<String>,
+    /// Items sent in this run, with the version known before. If the
+    /// server's differs right after, it mostly wrote it in its own way.
+    just_sent: HashMap<String, Option<Hash>>,
 }
 
 impl Run<'_> {
-    fn go(&mut self, removals: Removals) -> Result<()> {
-        self.place.recover(&self.state.items.values().map(|k| k.hash).collect(), self.extension())?;
-        match removals {
-            Removals::Ask => {}
-            Removals::Agreed { side, count } => self.state.removed(side).answer = Some(Answer::Agreed(count)),
-            Removals::Restore { side } => self.state.removed(side).answer = Some(Answer::Restore),
-        }
-        let files = self.scan()?;
-        let Listing { mut there, token, skipped, named } = self.changes_there()?;
+    fn go(&mut self, answer: Answer) -> Result<()> {
+        // Held to the end.
+        let mark = self.attach(answer)?;
+        let mut files = self.scan()?;
+        let whole = seconds().saturating_sub(self.state.last_whole_list) > WHOLE_LIST;
+        let Listing { mut there, token, skipped, named } = self.changes_there(whole)?;
+        self.renames(&files);
 
         let mut plan: Vec<Step> = Vec::new();
         for (name, known) in &self.state.items {
             let here = match files.get(&known.file) {
                 None => Here::Gone,
-                Some(Ok(hash)) if *hash == known.hash => Here::Same,
+                Some(Ok(content)) if content.hash == known.hash => Here::Same,
                 Some(Ok(_)) => Here::Changed,
                 Some(Err(reason)) => Here::Blocked(reason.clone()),
             };
@@ -484,13 +636,10 @@ impl Run<'_> {
                 plan.push(Step { name: name.clone(), there, here });
             }
         }
-        self.question(&plan, named)?;
-        self.place.mark()?;
-        let restore_there = self.state.here.answer == Some(Answer::Restore);
-        let restore_here = self.state.server.answer == Some(Answer::Restore);
+        self.question(&plan, answer, named)?;
 
-        let mapped: HashSet<&String> = self.state.items.values().map(|k| &k.file).collect();
-        for (file, content) in files.iter().filter(|(f, _)| !mapped.contains(f)) {
+        files.retain(|file, _| !self.files.has(file));
+        for (file, content) in &files {
             if content.is_ok() {
                 let [first, second] = server_names(file, self.extension());
                 self.unknown.entry(second).or_insert_with(|| file.clone());
@@ -500,18 +649,29 @@ impl Run<'_> {
         if skipped > 0 {
             self.report.problems.push(Problem { file: String::new(), reason: ProblemReason::UnusableName });
         }
+        let mut fetch: Vec<String> = there.into_iter().filter(|(_, t)| *t == There::Changed).map(|(name, _)| name).collect();
+        if let Some((id, count)) = &mut self.state.folder
+            && !(plan.is_empty() && fetch.is_empty() && files.is_empty())
+        {
+            *count += 1;
+            write_mark(&mark, &Mark { id: id.clone(), collection: collection_id(&self.state.url), count: *count })?;
+        }
 
         // Others' changes first: they arrive even when sending fails.
-        let mut fetch: Vec<String> = there.into_iter().filter(|(_, t)| *t == There::Changed).map(|(name, _)| name).collect();
         let mut rest = Vec::new();
         for Step { name, there, here } in plan {
+            let known = &self.state.items[&name];
+            let restore = known.decided == Some(Decided::Restore);
             match (there, here) {
                 (_, Here::Blocked(reason)) => {
-                    let file = self.state.items[&name].file.clone();
+                    let file = known.file.clone();
                     self.problem(file, reason, there != There::Same);
                 }
                 (There::Changed, _) => fetch.push(name),
-                (There::Same, Here::Gone) if restore_here => fetch.push(name),
+                (There::Same, Here::Gone) if restore => fetch.push(name),
+                // The server took it but never had it: this may be the only
+                // one there is.
+                (There::Gone, Here::Same) if restore || !known.seen && !named => rest.push((name, There::Gone, Here::Changed)),
                 (there, here) => rest.push((name, there, here)),
             }
         }
@@ -520,7 +680,6 @@ impl Run<'_> {
         let mut again = Vec::new();
         for (name, there, here) in rest {
             match (there, here) {
-                (There::Gone, Here::Same) if restore_there => self.send(&name, true, &mut again)?,
                 (There::Gone, Here::Same) => self.remove_here(&name)?,
                 (There::Gone, Here::Gone) => self.forget(&name)?,
                 (There::Same, Here::Gone) => self.remove_there(&name, &mut again)?,
@@ -530,7 +689,7 @@ impl Run<'_> {
             }
         }
         for (file, content) in &files {
-            if self.state.items.values().any(|k| k.file == *file) {
+            if self.files.has(file) {
                 continue;
             }
             match content {
@@ -541,32 +700,84 @@ impl Run<'_> {
             }
         }
         self.receive(&again)?;
+        for name in std::mem::take(&mut self.edited) {
+            // A change that is even newer waits for the next run.
+            let mut later = Vec::new();
+            self.send(&name, false, &mut later)?;
+            self.all_done &= later.is_empty();
+        }
         if self.all_done {
             self.state.token = token;
-        }
-        if self.no_room {
-            return Err(Error::ServerFull);
-        }
-        for side in [Side::ThisComputer, Side::Server] {
-            let removed = self.state.removed(side);
-            if removed.answer.take().is_some() {
-                // The person has seen these; count anew from here.
-                *removed = Removed::default();
+            if !named {
+                self.state.last_whole_list = seconds();
             }
         }
-        Ok(())
+        if self.no_room { Err(Error::ServerFull) } else { Ok(()) }
+    }
+
+    /// Makes sure that this is the folder of the last time, or makes it the
+    /// folder from now on.
+    fn attach(&mut self, answer: Answer) -> Result<File> {
+        let mark = self.place.mark();
+        let ours = collection_id(&self.state.url);
+        let result = if self.state.is_folder(mark.as_ref()) {
+            let held = self.place.hold();
+            if !self.state.is_folder(self.place.mark().as_ref()) {
+                return Err(Error::OtherFolder);
+            }
+            held
+        } else {
+            if !self.state.items.is_empty() && answer != Answer::UseThisFolder && !self.is_all_there()? {
+                return Err(Error::OtherFolder);
+            }
+            if mark.is_some_and(|m| m.collection != ours) {
+                return Err(Error::FolderTaken);
+            }
+            if answer == Answer::UseThisFolder {
+                // As with a lost state: compare everything, remove nothing.
+                let fresh = State::new(&self.state.path, &self.state.url);
+                self.state = State { last_success: self.state.last_success, ..fresh };
+                self.files = Names::default();
+            }
+            let id = new_id()?;
+            let held = self.place.set_mark(&Mark { id: id.clone(), collection: ours, count: 0 });
+            if held.is_ok() {
+                self.state.folder = Some((id, 0));
+            }
+            held
+        };
+        let held = match result {
+            Err(e) if e.kind() == ErrorKind::ResourceBusy => return Err(Error::AlreadyRunning),
+            other => other?,
+        };
+        let known: Vec<(&str, Hash)> = self.state.items.values().map(|k| (k.file.as_str(), k.hash)).collect();
+        self.place.recover(&known, self.extension())?;
+        Ok(held)
+    }
+
+    /// Whether the folder holds just what the state says. Then only its
+    /// mark was lost.
+    fn is_all_there(&self) -> Result<bool> {
+        for known in self.state.items.values() {
+            self.client.options().cancel.check()?;
+            if !matches!(self.place.look(&known.file), Ok(Look::File { hash, .. }) if hash == known.hash) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Call right before each change, here or there, that rests on what is
+    /// in the folder.
+    fn still_here(&self) -> Result<()> {
+        if self.state.is_folder(self.place.mark().as_ref()) { Ok(()) } else { Err(Error::OtherFolder) }
     }
 
     /// The items' files in the folder with their contents' hashes, or why
     /// they cannot be read. Hidden and other files are left alone.
-    fn scan(&mut self) -> Result<BTreeMap<String, std::result::Result<Hash, ProblemReason>>> {
+    fn scan(&mut self) -> Result<Files> {
         let mut files = BTreeMap::new();
-        let entries = match fs::read_dir(&self.place.folder) {
-            // The question before removing anything deals with this.
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(files),
-            other => other?,
-        };
-        for entry in entries {
+        for entry in fs::read_dir(&self.place.folder)? {
             self.client.options().cancel.check()?;
             let name = entry?.file_name();
             let ours = Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case(self.extension()));
@@ -582,7 +793,12 @@ impl Run<'_> {
             };
             let content = match self.place.look(&name) {
                 Ok(Look::Missing) => continue,
-                Ok(Look::File { hash, .. }) => Ok(hash),
+                Ok(Look::File { hash, data }) => {
+                    // Only a file that is new needs its UID, to see whether
+                    // it is an old one renamed.
+                    let uid = data.filter(|_| !self.files.has(&name)).and_then(|d| Shape::of(&d, self.block()).uid().map(str::to_owned));
+                    Ok(Content { hash, uid })
+                }
                 Ok(Look::NotAFile) => Err(ProblemReason::NotAFile),
                 Err(e) => Err(ProblemReason::Disk(e.kind())),
             };
@@ -591,7 +807,49 @@ impl Run<'_> {
                 return Err(Error::TooLarge);
             }
         }
+        self.still_here()?;
         Ok(files)
+    }
+
+    /// A file under another name is the same item: nothing to remove and to
+    /// make anew, which would look like a cancellation to others.
+    fn renames(&mut self, files: &Files) {
+        let mut by_hash: HashMap<Hash, &String> = HashMap::new();
+        let mut by_uid: HashMap<&str, &String> = HashMap::new();
+        for (file, content) in files.iter().filter(|(f, _)| !self.files.has(f)) {
+            if let Ok(content) = content {
+                by_hash.insert(content.hash, file);
+                if let Some(uid) = &content.uid {
+                    by_uid.insert(uid, file);
+                }
+            }
+        }
+        let mut moved = Vec::new();
+        for (name, known) in &self.state.items {
+            if files.contains_key(&known.file) {
+                continue;
+            }
+            let found = by_hash.get(&known.hash).or_else(|| by_uid.get(known.uid.as_deref()?)).copied();
+            if let Some(file) = found.cloned() {
+                by_hash.retain(|_, f| **f != file);
+                by_uid.retain(|_, f| **f != file);
+                moved.push((name.clone(), file));
+            }
+        }
+        for (name, file) in moved {
+            if let Some(known) = self.state.items.get_mut(&name) {
+                self.files.remove(&known.file);
+                self.files.add(&file);
+                known.file = file;
+            }
+        }
+    }
+
+    fn block(&self) -> &'static str {
+        match self.collection.collection_type {
+            CollectionType::Calendar => "VCALENDAR",
+            CollectionType::AddressBook => "VCARD",
+        }
     }
 
     fn extension(&self) -> &'static str {
@@ -601,10 +859,11 @@ impl Run<'_> {
         }
     }
 
-    fn changes_there(&self) -> Result<Listing> {
-        let known = &self.state.items;
-        let differs = |name: &str, etag: &Option<String>| known.get(name).is_none_or(|k| k.etag.is_empty() || Some(&k.etag) != etag.as_ref());
-        let (mut listed, mut gone, token, skipped, named) = match self.client.changes(self.collection, self.state.token.as_deref())? {
+    fn changes_there(&mut self, whole: bool) -> Result<Listing> {
+        let token = self.state.token.as_deref().filter(|_| !whole);
+        let changes = self.client.changes(self.collection, token)?;
+        let known = &mut self.state.items;
+        let (mut listed, mut gone, token, skipped, named) = match changes {
             Changes::Since { changed, removed, token, skipped } => {
                 // Nextcloud also names copies in its trash.
                 let gone: Vec<String> = removed.into_iter().filter(|r| known.contains_key(r)).collect();
@@ -623,50 +882,74 @@ impl Run<'_> {
         listed.extend(alive);
         let mut there: BTreeMap<String, There> = gone.into_iter().map(|g| (g, There::Gone)).collect();
         for item in listed {
-            if differs(&item.name, &item.etag) {
-                there.insert(item.name, There::Changed);
+            match known.get_mut(&item.name) {
+                Some(k) if !k.etag.is_empty() && Some(&k.etag) == item.etag.as_ref() => k.seen = true,
+                _ => {
+                    there.insert(item.name, There::Changed);
+                }
             }
         }
         Ok(Listing { there, token, skipped, named })
     }
 
-    /// Stops before an unusual share of the items on one side would go.
-    fn question(&mut self, plan: &[Step], named: bool) -> Result<()> {
+    /// Notes the person's answer, and stops before an unusual share of the
+    /// items on one side would go.
+    fn question(&mut self, plan: &[Step], answer: Answer, named: bool) -> Result<()> {
         let total = self.state.items.len();
-        let marked = self.place.is_marked();
+        let had_token = self.state.token.is_some();
         let now = seconds();
+        let asked = self.state.question.take();
         for side in [Side::ThisComputer, Side::Server] {
+            let unseen = |s: &Step| side == Side::ThisComputer && !named && !self.state.items[&s.name].seen;
+            let missing = |s: &&Step| match side {
+                Side::ThisComputer => s.there == There::Gone && !unseen(s),
+                Side::Server => s.here == Here::Gone && !self.collection.read_only,
+            };
+            let goes = |s: &&Step| match side {
+                Side::ThisComputer => s.here == Here::Same,
+                Side::Server => s.there == There::Same,
+            };
             // `missing` is all that the other side lacks, also where a
             // change will bring it back: that is what looks unusual.
-            let (missing, removed) = match side {
-                Side::ThisComputer => (plan.iter().filter(|s| s.there == There::Gone).count(), plan.iter().filter(|s| s.there == There::Gone && s.here == Here::Same).count()),
-                Side::Server => (plan.iter().filter(|s| s.here == Here::Gone).count(), plan.iter().filter(|s| s.there == There::Same && s.here == Here::Gone).count()),
-            };
+            let all_missing: Vec<String> = plan.iter().filter(missing).map(|s| s.name.clone()).collect();
+            let mut going: Vec<String> = plan.iter().filter(missing).filter(goes).map(|s| s.name.clone()).collect();
+            let of_question: HashSet<&String> = asked.iter().filter(|q| q.0.side == side).flat_map(|q| &q.1).collect();
+            for name in &going {
+                let known = self.state.items.get_mut(name).expect("the plan is made of known items");
+                match answer {
+                    Answer::Remove { side: s } if s == side && of_question.contains(name) => known.decided = Some(Decided::Remove(side)),
+                    Answer::Restore { side: s } if s == side => known.decided = Some(Decided::Restore),
+                    _ => {}
+                }
+            }
+            let undecided = |name: &String| !matches!(self.state.items[name].decided, Some(Decided::Restore)) && self.state.items[name].decided != Some(Decided::Remove(side));
+            let open = all_missing.iter().filter(|n| undecided(n)).count();
+            going.retain(undecided);
             let past = self.state.removed(side);
             if now < past.since || now - past.since > WINDOW {
-                *past = Removed { since: now, of: total, count: 0, answer: past.answer };
+                *past = Removed { since: now, of: total, count: 0 };
             }
             past.of = past.of.max(total);
-            if removed == 0 || (side == Side::Server && self.collection.read_only) {
-                past.answer = None;
+            if going.is_empty() {
                 continue;
             }
-            match past.answer {
-                Some(Answer::Restore) => continue,
-                Some(Answer::Agreed(count)) if removed <= count => continue,
-                _ => past.answer = None,
-            }
-            // A single item may go without a question, unless there is a
-            // sign that the whole place is missing.
-            let doubtful = match side {
-                Side::ThisComputer => !named,
-                Side::Server => !marked,
-            };
-            let all = missing == total && (total > 1 || doubtful);
-            let together = past.count + missing;
+            // The token was good, yet the server did not name what is gone:
+            // it may have been restored from a backup.
+            let doubtful = side == Side::ThisComputer && had_token && !named;
+            let together = past.count + open;
             let share = together >= 5 && together * 4 > past.of || together >= 3 && together * 2 > past.of;
-            if all || share || together >= MANY || side == Side::Server && !marked {
-                return Err(Error::ManyRemovals { side, removed, total });
+            if doubtful || all_missing.len() == total && total > 1 || share || together >= MANY {
+                let question = Question { side, removed: going.len(), total };
+                self.state.question = Some((question, going));
+                return Err(Error::ManyRemovals { side, removed: question.removed, total });
+            }
+        }
+        // A decision is about an item that is missing. One that is back is
+        // like any other.
+        let missing: HashSet<&String> = plan.iter().filter(|s| s.there == There::Gone || s.here == Here::Gone).map(|s| &s.name).collect();
+        for (name, known) in &mut self.state.items {
+            if !missing.contains(name) {
+                known.decided = None;
             }
         }
         Ok(())
@@ -726,35 +1009,61 @@ impl Run<'_> {
     /// Puts the server's version into the folder.
     fn keep(&mut self, item: Item) -> Result<()> {
         let file = self.file_for(&item.name);
-        if let Some(reason) = self.fault(Some(&item.data)) {
-            self.problem(file, reason, true);
+        let shape = Shape::of(&item.data, self.block());
+        if item.data.len() > self.client.options().max_item || !shape.whole {
+            self.problem(file, if shape.whole { ProblemReason::TooLarge } else { ProblemReason::NotAnItem }, true);
             return Ok(());
         }
         let new = hash(&item.data);
-        let put = match self.place.look(&file) {
-            Ok(Look::File { hash, .. }) if hash == new => None,
-            Ok(_) => {
-                let known: Vec<Hash> = self.state.items.get(&item.name).map(|k| k.hash).into_iter().collect();
-                match self.place.put(&file, Fill::Bytes(&item.data), &known) {
-                    Ok(put) => Some(put),
-                    Err(e) => return self.disk_problem(file, e, true),
-                }
-            }
+        let known = self.state.items.get(&item.name).cloned();
+        let look = match self.place.look(&file) {
+            Ok(look) => look,
             Err(e) => return self.disk_problem(file, e, true),
         };
-        match put {
-            None => {}
-            Some(Put::Done) => self.report.received.push(file.clone()),
-            Some(Put::Kept(copy)) => {
-                self.report.received.push(file.clone());
-                self.report.conflicts.push(Conflict { file: file.clone(), copy });
+        let current = match &look {
+            Look::File { hash, .. } => Some(*hash),
+            _ => None,
+        };
+        let mut row = Known { file: file.clone(), etag: item.etag.unwrap_or_default(), hash: new, uid: shape.uid().map(str::to_owned), seen: true, decided: None };
+        let known_there = known.as_ref().is_some_and(|k| k.hash == new);
+        if known_there && current.is_some_and(|c| c != new) {
+            // Only its tag is new; the edit here is made from this version.
+            self.edited.push(item.name.clone());
+        } else if current.is_some_and(|c| c != new) && self.just_sent.get(&item.name) == Some(&Some(new)) {
+            // The server said it took the edit and still has the version
+            // from before. The edit stays and is sent again next time.
+            self.problem(file.clone(), ProblemReason::NotDelivered, false);
+        } else if current != Some(new) {
+            let mut droppable: Vec<Hash> = known.iter().map(|k| k.hash).collect();
+            // Sent from here, but the server was never seen to have it: what
+            // it has now may be someone else's, or less than it was given.
+            let unseen = known.as_ref().filter(|k| !k.seen);
+            let just_sent = self.just_sent.contains_key(&item.name);
+            let (less, other) = match &look {
+                Look::File { data: Some(old), .. } => (Shape::of(old, self.block()).parts > shape.parts, loses_lines(old, &item.data)),
+                _ => (false, true),
+            };
+            if unseen.is_some_and(|k| less || k.etag.is_empty() && !just_sent) {
+                droppable.clear();
             }
-            Some(Put::NotAFile) => {
-                self.problem(file, ProblemReason::NotAFile, true);
-                return Ok(());
+            self.place.retire.set(unseen.is_some() && other);
+            self.still_here()?;
+            match self.place.put(&file, Fill::Bytes(&item.data), &droppable) {
+                Ok(Put::Done) => {}
+                Ok(Put::Kept(copy)) => self.report.conflicts.push(Conflict { file: file.clone(), copy }),
+                Ok(Put::NotAFile) => {
+                    self.problem(file, ProblemReason::NotAFile, true);
+                    return Ok(());
+                }
+                Err(e) => return self.disk_problem(file, e, true),
             }
+            self.report.received.push(file.clone());
         }
-        self.state.items.insert(item.name, Known { file, etag: item.etag.unwrap_or_default(), hash: new });
+        if row.uid.is_none() {
+            row.uid = known.and_then(|k| k.uid);
+        }
+        self.files.add(&file);
+        self.state.items.insert(item.name, row);
         self.done()
     }
 
@@ -762,8 +1071,7 @@ impl Run<'_> {
     fn send(&mut self, name: &str, anew: bool, again: &mut Vec<String>) -> Result<()> {
         let known = self.state.items[name].clone();
         if !anew && known.etag.is_empty() && !self.collection.read_only {
-            // Which version this edit was made from is not certain.
-            again.push(name.to_owned());
+            self.problem(known.file, ProblemReason::NoVersions, false);
             return Ok(());
         }
         let Some((data, hash)) = self.sendable(&known.file)? else {
@@ -774,7 +1082,7 @@ impl Run<'_> {
             true => self.client.create(self.collection, name, &data),
             false => self.client.update(self.collection, name, &known.etag, &data),
         };
-        self.sent(name, known.file, hash, result, anew, again)
+        self.sent(name, known.file, (hash, &data), result, anew, again)
     }
 
     fn send_new(&mut self, file: &str, again: &mut Vec<String>) -> Result<()> {
@@ -790,22 +1098,31 @@ impl Run<'_> {
         // If it is taken on the server, its item belongs to this file.
         self.unknown.insert(name.clone(), file.to_owned());
         let result = self.client.create(self.collection, &name, &data);
-        self.sent(&name, file.to_owned(), hash, result, false, again)
+        self.sent(&name, file.to_owned(), (hash, &data), result, false, again)
     }
 
-    fn sent(&mut self, name: &str, file: String, hash: Hash, result: Result<Option<String>>, anew: bool, again: &mut Vec<String>) -> Result<()> {
+    fn sent(&mut self, name: &str, file: String, (hash, data): (Hash, &[u8]), result: Result<Option<String>>, anew: bool, again: &mut Vec<String>) -> Result<()> {
         match result {
             Ok(etag) => {
                 if etag.is_none() {
                     // The server changed it while saving: take its version.
                     again.push(name.to_owned());
                 }
-                self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash });
+                let uid = Shape::of(data, self.block()).uid().map(str::to_owned);
+                self.files.add(&file);
+                let before = self.state.items.get(name).map(|k| k.hash).filter(|_| !anew);
+                self.just_sent.insert(name.to_owned(), before);
+                self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash, uid, seen: false, decided: None });
                 self.report.sent.push(file);
                 self.done()
             }
-            // Someone was faster: this is a change on both sides now.
+            // Someone was faster: this is a change on both sides now. Some
+            // servers say 404 when the item is gone.
             Err(Error::ChangedOnServer) => {
+                again.push(name.to_owned());
+                Ok(())
+            }
+            Err(Error::NotFound) if self.state.items.contains_key(name) && !anew => {
                 again.push(name.to_owned());
                 Ok(())
             }
@@ -831,10 +1148,15 @@ impl Run<'_> {
             ProblemReason::Server(Error::ServerFull)
         } else {
             match self.place.look(file) {
-                Ok(Look::File { hash, data }) => match (self.fault(data.as_deref()), data) {
-                    (None, Some(data)) => return Ok(Some((data, hash))),
-                    (reason, _) => reason.unwrap_or(ProblemReason::TooLarge),
-                },
+                Ok(Look::File { data: None, .. }) => ProblemReason::TooLarge,
+                Ok(Look::File { hash, data: Some(data) }) => {
+                    let shape = Shape::of(&data, self.block());
+                    if shape.whole && shape.is_single() {
+                        self.still_here()?;
+                        return Ok(Some((data, hash)));
+                    }
+                    if shape.whole { ProblemReason::SeveralItems } else { ProblemReason::NotAnItem }
+                }
                 Ok(Look::Missing) => ProblemReason::ChangedMeanwhile,
                 Ok(Look::NotAFile) => ProblemReason::NotAFile,
                 Err(e) => ProblemReason::Disk(e.kind()),
@@ -846,9 +1168,10 @@ impl Run<'_> {
 
     fn remove_here(&mut self, name: &str) -> Result<()> {
         let known = self.state.items[name].clone();
-        match self.place.take_away(&known.file, &known.hash) {
+        self.still_here()?;
+        match self.place.take_away(&known.file, &known.hash, true) {
             Ok(Taken::Done) => {
-                self.state.here.count += 1;
+                self.state.here.count += usize::from(known.decided.is_none());
                 self.report.removed_here.push(known.file);
                 self.forget(name)
             }
@@ -869,6 +1192,9 @@ impl Run<'_> {
         let known = self.state.items[name].clone();
         // In a collection that can only be read, the file comes back.
         if self.collection.read_only || known.etag.is_empty() {
+            if !self.collection.read_only {
+                self.problem(known.file, ProblemReason::NoVersions, false);
+            }
             again.push(name.to_owned());
             return Ok(());
         }
@@ -877,9 +1203,10 @@ impl Run<'_> {
             self.problem(known.file, ProblemReason::ChangedMeanwhile, false);
             return Ok(());
         }
+        self.still_here()?;
         match self.client.remove(self.collection, name, &known.etag) {
             Ok(()) | Err(Error::NotFound) => {
-                self.state.server.count += 1;
+                self.state.server.count += usize::from(known.decided.is_none());
                 self.report.removed_there.push(known.file);
                 self.forget(name)
             }
@@ -897,7 +1224,9 @@ impl Run<'_> {
     }
 
     fn forget(&mut self, name: &str) -> Result<()> {
-        self.state.items.remove(name);
+        if let Some(known) = self.state.items.remove(name) {
+            self.files.remove(&known.file);
+        }
         self.done()
     }
 
@@ -930,30 +1259,15 @@ impl Run<'_> {
         self.state.save()
     }
 
-    /// Why this is not an item to pass on: too large, half a file, an error
-    /// page. `None`: it is fine.
-    fn fault(&self, data: Option<&[u8]>) -> Option<ProblemReason> {
-        let what = match self.collection.collection_type {
-            CollectionType::Calendar => "VCALENDAR",
-            CollectionType::AddressBook => "VCARD",
-        };
-        let Some(data) = data.filter(|d| d.len() <= self.client.options().max_item) else { return Some(ProblemReason::TooLarge) };
-        let Ok(text) = std::str::from_utf8(data) else { return Some(ProblemReason::NotAnItem) };
-        let text = text.trim_start_matches('\u{feff}').trim();
-        let line = |line: Option<&str>, word: &str| line.is_some_and(|l| l.trim().eq_ignore_ascii_case(&format!("{word}:{what}")));
-        let whole = line(text.lines().next(), "BEGIN") && line(text.lines().last(), "END");
-        (!whole).then_some(ProblemReason::NotAnItem)
-    }
-
     /// The file for an item that is new here.
     fn file_name(&self, name: &str) -> String {
         let extension = self.extension();
-        let mapped = |file: &str| self.state.items.values().any(|k| k.file.eq_ignore_ascii_case(file));
+        let mapped = |file: &str| self.files.has_like(file);
         let there = |file: &str| self.place.folder.join(file).symlink_metadata().ok().map(|m| m.is_file());
         // A file made here whose item reached the server without this
         // computer learning of it, or from a lost state file. `keep`
         // compares the two.
-        if let Some(file) = self.unknown.get(name).filter(|f| !self.state.items.values().any(|k| k.file == **f)) {
+        if let Some(file) = self.unknown.get(name).filter(|f| !self.files.has(f)) {
             return file.clone();
         }
         let safe = safe(stem(name, extension));
@@ -972,6 +1286,18 @@ impl Run<'_> {
         }
         (0..).map(marked).find(|f| !mapped(f) && there(f).is_none()).expect("some number is free")
     }
+}
+
+/// A collection's address, as short as a mark needs it and unreadable for
+/// others.
+fn collection_id(url: &str) -> String {
+    hex(&hash(url.as_bytes()))[..32].to_owned()
+}
+
+fn new_id() -> Result<String> {
+    let mut bytes = [0; 32];
+    File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))?;
+    Ok(hex(&bytes)[..32].to_owned())
 }
 
 /// Trouble that may be about a single item. Some servers fail with 500 over
@@ -1014,21 +1340,33 @@ impl State {
         }
     }
 
-    /// Without `url`, the state of whichever collection it is.
-    fn load(path: &Path, url: Option<&str>) -> Result<Self> {
-        const BROKEN: Error = Error::State("it is damaged");
-        let mut state = Self {
+    /// Whether this is the folder of the last time, as it was then. The
+    /// mark is written before the state, so it may be one ahead.
+    fn is_folder(&self, mark: Option<&Mark>) -> bool {
+        matches!((&self.folder, mark), (Some((id, count)), Some(m)) if m.id == *id && (m.count == *count || m.count == count + 1))
+    }
+
+    fn new(path: &Path, url: &str) -> Self {
+        Self {
             path: path.to_owned(),
-            url: url.unwrap_or_default().to_owned(),
+            url: url.to_owned(),
             token: None,
             items: BTreeMap::new(),
+            folder: None,
             last_success: None,
+            last_whole_list: 0,
             last_error: None,
             question: None,
             problems: Vec::new(),
             here: Removed::default(),
             server: Removed::default(),
-        };
+        }
+    }
+
+    /// Without `url`, the state of whichever collection it is.
+    fn load(path: &Path, url: Option<&str>) -> Result<Self> {
+        const BROKEN: Error = Error::State("it is damaged");
+        let mut state = Self::new(path, url.unwrap_or_default());
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(state),
@@ -1046,6 +1384,8 @@ impl State {
         state.token = json["token"].as_str().map(str::to_owned);
         let text = |v: &Value| v.as_str().map(str::to_owned);
         let count = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+        state.folder = text(&json["folder"]["id"]).zip(json["folder"]["count"].as_u64());
+        state.last_whole_list = json["last_whole_list"].as_u64().unwrap_or(0);
         state.last_success = json["last_success"].as_u64();
         state.last_error = text(&json["last_error"]["code"]).zip(json["last_error"]["at"].as_u64());
         let asked = &json["question"];
@@ -1055,7 +1395,8 @@ impl State {
             _ => None,
         };
         if let (Some(side), Some(removed), Some(total)) = (side, count(&asked["removed"]), count(&asked["total"])) {
-            state.question = Some(Question { side, removed, total });
+            let names = asked["items"].as_array().into_iter().flatten().filter_map(text).collect();
+            state.question = Some((Question { side, removed, total }, names));
         }
         for problem in json["problems"].as_array().into_iter().flatten().take(MAX_PROBLEMS) {
             if let (Some(file), Some(code)) = (text(&problem["file"]), text(&problem["code"])) {
@@ -1064,11 +1405,7 @@ impl State {
         }
         for (key, side) in [("removed_here", Side::ThisComputer), ("removed_there", Side::Server)] {
             let past = &json[key];
-            let answer = match &past["answer"] {
-                Value::String(s) if s == "restore" => Some(Answer::Restore),
-                n => count(n).map(Answer::Agreed),
-            };
-            *state.removed(side) = Removed { since: past["since"].as_u64().unwrap_or(0), of: count(&past["of"]).unwrap_or(0), count: count(&past["count"]).unwrap_or(0), answer };
+            *state.removed(side) = Removed { since: past["since"].as_u64().unwrap_or(0), of: count(&past["of"]).unwrap_or(0), count: count(&past["count"]).unwrap_or(0) };
         }
         let mut files = HashSet::new();
         for (name, item) in json["items"].as_object().ok_or(BROKEN)? {
@@ -1078,28 +1415,47 @@ impl State {
                 return Err(BROKEN);
             }
             let hash = text(&item["sha256"]).and_then(|h| Fingerprint::parse(&h)).ok_or(BROKEN)?.0;
-            state.items.insert(name.clone(), Known { file, etag: text(&item["etag"]).ok_or(BROKEN)?, hash });
+            let decided = match item["decided"].as_str() {
+                Some("remove-here") => Some(Decided::Remove(Side::ThisComputer)),
+                Some("remove-there") => Some(Decided::Remove(Side::Server)),
+                Some("restore") => Some(Decided::Restore),
+                _ => None,
+            };
+            let known = Known { file, etag: text(&item["etag"]).ok_or(BROKEN)?, hash, uid: text(&item["uid"]), seen: item["seen"] != false, decided };
+            state.items.insert(name.clone(), known);
         }
         Ok(state)
     }
 
     fn save(&self) -> Result<()> {
-        let items: serde_json::Map<String, Value> = self.items.iter().map(|(name, k)| (name.clone(), json!({ "file": k.file, "etag": k.etag, "sha256": hex(&k.hash) }))).collect();
-        let error = self.last_error.as_ref().map(|(code, at)| json!({ "code": code, "at": at }));
-        let question = self.question.map(|q| json!({ "side": if q.side == Side::Server { "server" } else { "this-computer" }, "removed": q.removed, "total": q.total }));
-        let problems: Vec<Value> = self.problems.iter().map(|p| json!({ "file": p.file, "code": p.code })).collect();
-        let removed = |r: &Removed| {
-            let answer = match r.answer {
-                None => Value::Null,
-                Some(Answer::Restore) => "restore".into(),
-                Some(Answer::Agreed(n)) => n.into(),
-            };
-            json!({ "since": r.since, "of": r.of, "count": r.count, "answer": answer })
+        let item = |k: &Known| {
+            let mut row = json!({ "file": k.file, "etag": k.etag, "sha256": hex(&k.hash) });
+            if let Some(uid) = &k.uid {
+                row["uid"] = uid.as_str().into();
+            }
+            if !k.seen {
+                row["seen"] = false.into();
+            }
+            match k.decided {
+                None => {}
+                Some(Decided::Remove(Side::ThisComputer)) => row["decided"] = "remove-here".into(),
+                Some(Decided::Remove(Side::Server)) => row["decided"] = "remove-there".into(),
+                Some(Decided::Restore) => row["decided"] = "restore".into(),
+            }
+            row
         };
+        let items: serde_json::Map<String, Value> = self.items.iter().map(|(name, k)| (name.clone(), item(k))).collect();
+        let error = self.last_error.as_ref().map(|(code, at)| json!({ "code": code, "at": at }));
+        let question = self.question.as_ref().map(|(q, names)| json!({ "side": if q.side == Side::Server { "server" } else { "this-computer" }, "removed": q.removed, "total": q.total, "items": names }));
+        let problems: Vec<Value> = self.problems.iter().map(|p| json!({ "file": p.file, "code": p.code })).collect();
+        let removed = |r: &Removed| json!({ "since": r.since, "of": r.of, "count": r.count });
+        let folder = self.folder.as_ref().map(|(id, count)| json!({ "id": id, "count": count }));
         let json = json!({
             "version": 1,
             "collection": self.url,
             "token": self.token,
+            "folder": folder,
+            "last_whole_list": self.last_whole_list,
             "last_success": self.last_success,
             "last_error": error,
             "question": question,

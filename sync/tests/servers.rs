@@ -184,3 +184,25 @@ fn an_app_password_is_taken_back() {
     assert_eq!(app.collections().unwrap_err(), Error::SignInRefused);
     own.collections().unwrap();
 }
+
+/// What a second review said from memory: a file with several contacts is
+/// cut to its first one. The library must not send one; this shows what the
+/// server would do.
+#[test]
+fn several_contacts_in_one_file() {
+    if !on() {
+        return;
+    }
+    for address in [NEXTCLOUD, RADICALE] {
+        let client = client(address);
+        let book = of(&client.collections().unwrap(), CollectionType::AddressBook);
+        let name = "hewn-several.vcf";
+        if let Some(old) = client.still_there(&book, &[name.to_owned()]).unwrap().pop() {
+            client.remove(&book, name, &old.etag.unwrap()).unwrap();
+        }
+        let both = [card("hewn-a", "Anna A"), card("hewn-b", "Ben B")].concat();
+        let answer = client.create(&book, name, &both);
+        let kept = client.read(&book, &[name.to_owned()]).unwrap().pop().map(|i| String::from_utf8(i.data).unwrap().matches("BEGIN:VCARD").count());
+        println!("{address}: {answer:?}, cards kept: {kept:?}");
+    }
+}

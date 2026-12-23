@@ -12,11 +12,12 @@ mod files;
 mod folder;
 mod http;
 mod login;
+mod shape;
 mod tls;
 mod xml;
 
 pub use dav::{Changes, Client, Collection, CollectionType, Item, Listed};
 pub use error::{CertificateProblem, CertificateReason, Error, Fingerprint, Result, Side, TrustedCertificate};
-pub use folder::{Conflict, LastError, Problem, ProblemReason, Question, Removals, Report, Settle, Status, StoredProblem, conflicts, settle, status, stop_syncing, sync_folder};
+pub use folder::{Answer, Conflict, LastError, Problem, ProblemReason, Question, RemovedFile, Report, Settle, Status, StoredProblem, conflicts, put_back, removed_files, settle, status, stop_syncing, sync_folder};
 pub use http::{Cancel, Options, Secret};
 pub use login::{BrowserSignIn, SignedIn};

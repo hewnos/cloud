@@ -49,6 +49,13 @@ pub enum Error {
     /// A sync would remove an unusual share of the items on one side.
     /// Nothing was removed. Ask the person, then run again allowing it.
     ManyRemovals { side: Side, removed: usize, total: usize },
+    /// The folder is not the one that was synced before: it is missing, its
+    /// drive is not connected, or it was put back from a backup. Nothing was
+    /// done. Try again when the right one is there, or answer with
+    /// [`Answer::UseThisFolder`](crate::Answer::UseThisFolder).
+    OtherFolder,
+    /// The folder is synced with another calendar or address book.
+    FolderTaken,
     /// Another sync of the same folder is running.
     AlreadyRunning,
     /// Reading or writing on this computer failed.
@@ -155,6 +162,8 @@ impl fmt::Display for Error {
                 let side = if *side == Side::Server { "on the server" } else { "on this computer" };
                 write!(f, "{removed} of {total} items would be removed {side}")
             }
+            Self::OtherFolder => f.write_str("this is not the folder that was synced before"),
+            Self::FolderTaken => f.write_str("the folder is synced with something else"),
             Self::AlreadyRunning => f.write_str("a sync of this folder is already running"),
             Self::Disk(kind) => write!(f, "reading or writing on this computer failed: {kind}"),
             Self::State(why) => write!(f, "the sync state cannot be used: {why}"),
@@ -186,6 +195,8 @@ impl Error {
             Self::BadAnswer(_) => "bad-answer",
             Self::Status(_) => "status",
             Self::ManyRemovals { .. } => "many-removals",
+            Self::OtherFolder => "other-folder",
+            Self::FolderTaken => "folder-taken",
             Self::AlreadyRunning => "already-running",
             Self::Disk(_) => "disk",
             Self::State(_) => "state",
