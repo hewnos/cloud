@@ -2413,6 +2413,21 @@ fn an_open_folder_that_moves() {
     quiet(&data, &a);
 }
 
+/// Replaced by something shorter or longer between the list and the
+/// download: the same sync gets the new one.
+#[test]
+fn another_length_at_the_last_moment() {
+    for new in ["x", "much longer than it was"] {
+        let (data, a) = start(&["k"]);
+        a.sync();
+        data.lock().unwrap().put("a", b"as listed");
+        data.lock().unwrap().hook = Some(("GET a".into(), Box::new(move |d| d.put("a", new.as_bytes()))));
+        let report = a.sync();
+        assert_eq!((a.read("a").as_str(), report.problems), (new, vec![]));
+        quiet(&data, &a);
+    }
+}
+
 /// `cargo test --features pretend-fat --test files on_fat`: names lead to the
 /// entry that differs only in large and small letters.
 #[cfg(feature = "pretend-fat")]

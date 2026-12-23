@@ -175,13 +175,9 @@ impl Client {
             headers.extend(entry.etag.iter().map(|e| ("If-Match", e.clone())));
             headers.push(("Range", format!("bytes={from}-")));
         }
-        let answer = self.http.get_file(&self.inside(folder, &entry.name)?, &Call { method: "GET", headers, body: Vec::new() }, from, size, to)?;
+        let answer = self.http.get_file(&self.inside(folder, &entry.name)?, &Call { method: "GET", headers, body: Vec::new() }, from, size, entry.etag.as_deref(), to)?;
         check(answer.status)?;
-        match (&entry.etag, &answer.etag) {
-            _ if !matches!(answer.status, 200 | 206) => Err(Error::BadAnswer("not the whole file")),
-            (Some(known), Some(got)) if known != got => Err(Error::ChangedOnServer),
-            _ => Ok(()),
-        }
+        if matches!(answer.status, 200 | 206) { Ok(()) } else { Err(Error::BadAnswer("not the whole file")) }
     }
 
     /// Sends the first `size` bytes of `file` and returns the new version's

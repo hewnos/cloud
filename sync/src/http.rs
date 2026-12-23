@@ -237,9 +237,10 @@ impl Http {
     }
 
     /// Asks for a file, or the rest of it, and writes it to `to` as it
-    /// arrives: up to `size` bytes if that is known, and never more. The time
-    /// limit is as in `send_file`.
-    pub fn get_file(&self, url: &Url, call: &Call<'_>, from: u64, size: Option<u64>, to: &mut dyn Write) -> Result<Answer> {
+    /// arrives: up to `size` bytes if that is known, and never more. Another
+    /// version than `known` is not read at all. The time limit is as in
+    /// `send_file`.
+    pub fn get_file(&self, url: &Url, call: &Call<'_>, from: u64, size: Option<u64>, known: Option<&str>, to: &mut dyn Write) -> Result<Answer> {
         let (mut response, url) = self.open(url, call, Out::NothingLong(0))?;
         let status = response.status().as_u16();
         // A server that does not know about parts sends all of it.
@@ -250,6 +251,11 @@ impl Http {
         }
         let mut left = size.map_or(u64::MAX, |size| size.saturating_sub(from));
         let etag = etag(&response);
+        if let (Some(known), Some(got)) = (known, &etag)
+            && known != got
+        {
+            return Err(Error::ChangedOnServer);
+        }
         let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
         let mut piece = vec![0; 64 << 10];
         loop {
