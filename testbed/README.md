@@ -1,0 +1,10 @@
+# Test servers
+
+Nextcloud and Radicale in containers, with one made-up account, for testing sync. They listen on 127.0.0.1 only. The passwords in this folder protect nothing: do not use this setup for real data.
+
+    ./up.sh      start, and make the account "anna"
+    ./down.sh    stop and remove everything
+
+    cd ../sync && HEWN_SYNC_TESTBED=1 cargo test --test servers -- --test-threads=1
+
+Nextcloud needs about 300 MB of memory, so stop it when the tests are done.

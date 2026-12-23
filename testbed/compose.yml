@@ -1,0 +1,39 @@
+# Throwaway servers for testing sync. Reachable from this computer only.
+# Every account and every item in them is made up. `down -v` removes it all.
+name: hewn-testbed
+services:
+  nextcloud:
+    image: nextcloud:34-apache
+    ports: ["127.0.0.1:18901:80"]
+    environment:
+      SQLITE_DATABASE: nextcloud
+      NEXTCLOUD_ADMIN_USER: testadmin
+      NEXTCLOUD_ADMIN_PASSWORD: only-for-the-testbed-admin
+      NEXTCLOUD_TRUSTED_DOMAINS: "localhost 127.0.0.1"
+    volumes: ["nextcloud:/var/www/html"]
+  radicale:
+    image: tomsquest/docker-radicale:3.9.4.0
+    ports: ["127.0.0.1:18902:5232"]
+    # Copied into the container, not mounted: a mount would need its files
+    # relabelled on a computer with SELinux.
+    configs:
+      - { source: radicale-config, target: /config/config }
+      - { source: radicale-users, target: /config/users }
+    volumes: ["radicale:/data"]
+configs:
+  radicale-config:
+    content: |
+      [server]
+      hosts = 0.0.0.0:5232
+      [auth]
+      type = htpasswd
+      htpasswd_filename = /config/users
+      htpasswd_encryption = plain
+      [storage]
+      filesystem_folder = /data/collections
+  radicale-users:
+    content: |
+      anna:only-for-the-testbed
+volumes:
+  nextcloud:
+  radicale:
