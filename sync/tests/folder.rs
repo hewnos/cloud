@@ -4631,3 +4631,28 @@ fn r8_giving_up_is_no_success() {
     a.sync();
     assert_eq!((a.files().len(), a.sync()), (40, nothing()));
 }
+
+/// While a sync is at work, a contact without a UID gets the name of a new
+/// file that this sync is about to send. It is a renamed one, not a new one:
+/// there is one of it, also when the next question is answered with "put them
+/// back".
+#[test]
+fn r9_renamed_over_a_new_one_in_the_middle() {
+    let (data, a) = contacts();
+    for name in ["a", "b", "c", "d"] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+    }
+    a.sync();
+    a.sync();
+    a.write("n.vcf", &card(None, "new"));
+    let (from, to) = (a.file("d.vcf"), a.file("n.vcf"));
+    data.lock().unwrap().at_request = Some((0, Box::new(move || fs::rename(&from, &to).unwrap())));
+    let report = a.sync();
+    assert_eq!((report.sent, report.problems), (vec![], vec![Problem { file: "n.vcf".into(), reason: ProblemReason::ChangedMeanwhile }]));
+    ["a.vcf", "b.vcf", "c.vcf"].iter().for_each(|name| fs::remove_file(a.file(name)).unwrap());
+    let Err(Error::ManyRemovals { side, .. }) = a.sync_with(Answer::None) else { panic!("no question") };
+    a.sync_with(Answer::Restore { side }).unwrap();
+    a.sync();
+    assert_eq!(a.sync(), nothing());
+    assert_eq!((a.files().len(), there(&data).len()), (4, 4));
+}
