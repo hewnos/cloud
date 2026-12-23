@@ -3077,6 +3077,10 @@ fn keep_mine_is_for_the_versions_of_the_question() {
     a.sync_with(Answer::Restore { side: HERE }).unwrap();
     (0..2).for_each(|_| drop(a.sync()));
     quiet(&data, &a);
+    // The answer is used up: the last word of the state on it is "nothing".
+    let state = fs::read_to_string(a.state()).unwrap();
+    let last = state.lines().rfind(|line| line.contains("\"note\":\"mine\""));
+    assert!(last.is_none_or(|line| !line.contains('[')), "{last:?}");
     let all: Vec<String> = names.iter().map(|n| there(&data, n).unwrap()).collect();
     assert_eq!(all, ["first a", "first b", "new work", "edited here", "first e", "first f"]);
     // Taking the server's holds for those versions too.
