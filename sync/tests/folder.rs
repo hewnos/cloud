@@ -3644,3 +3644,38 @@ fn r5_reading_many_large_items() {
     assert_eq!(a.client.read(&a.collection, &names[..50]).unwrap().len(), 50);
     assert_eq!(a.sync().received.len(), 60);
 }
+
+/// Two contacts exchange their files and only one has a UID.
+#[test]
+fn r5_files_exchanged_and_only_one_has_a_uid() {
+    let (data, a) = contacts();
+    for (name, uid) in [("a", Some("a")), ("b", None), ("c", Some("c")), ("d", Some("d")), ("e", None)] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(uid, name));
+    }
+    a.sync();
+    a.sync();
+    swap_files(&a, "a.vcf", "b.vcf");
+    assert_eq!(a.sync(), nothing());
+    // One that gets a UID is still the same.
+    a.write("e.vcf", &card(Some("e"), "with a UID now"));
+    assert_eq!((a.sync().sent, data.lock().unwrap().items.len()), (vec!["e.vcf".to_owned()], 5));
+}
+
+/// New names that the server calls removed.
+#[test]
+fn r5_new_names_that_are_called_removed() {
+    let (data, a, _) = start(6);
+    a.sync();
+    a.sync();
+    {
+        let mut data = data.lock().unwrap();
+        for i in 0..6 {
+            data.delete(&format!("e{i}.ics"));
+            data.put(&format!("srv{i}.ics"), &event(&format!("e{i}"), "first"));
+        }
+        data.delete("in the trash.ics");
+        data.lies = true;
+    }
+    assert_eq!(a.sync(), nothing());
+    assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (6, 6));
+}
