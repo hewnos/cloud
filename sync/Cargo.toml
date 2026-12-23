@@ -7,6 +7,8 @@ description = "Keeps calendars and contacts in step with a server that speaks Ca
 publish = false
 
 [dependencies]
+# Only to see whether ureq would write a password to the program's log.
+log = "0.4"
 percent-encoding = "2"
 quick-xml = { version = "0.42", default-features = false }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }

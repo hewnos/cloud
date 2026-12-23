@@ -89,6 +89,8 @@ pub struct Options {
     pub max_item: usize,
     /// Most items in one collection.
     pub max_items: usize,
+    /// Most bytes one sync may get, so that a server cannot fill the disk.
+    pub max_sync: u64,
     pub cancel: Cancel,
 }
 
@@ -104,6 +106,7 @@ impl Default for Options {
             max_answer: 64 << 20,
             max_item: 8 << 20,
             max_items: 100_000,
+            max_sync: 4 << 30,
             cancel: Cancel::default(),
         }
     }
@@ -240,6 +243,10 @@ impl Http {
 
     /// Up to the point where the answer's body begins.
     fn open(&self, url: &Url, call: &Call<'_>, out: Out<'_>) -> Result<(Response<ureq::Body>, Url)> {
+        // ureq hides the password in its own lines, but not in this one.
+        if log::log_enabled!(target: "ureq_proto::util", log::Level::Trace) {
+            return Err(Error::PasswordInLog);
+        }
         let mut url = url.clone();
         for _ in 0..6 {
             self.options.cancel.check()?;

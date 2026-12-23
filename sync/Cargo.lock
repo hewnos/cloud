@@ -282,6 +282,7 @@ dependencies = [
 name = "hewn-sync"
 version = "0.1.0"
 dependencies = [
+ "log",
  "percent-encoding",
  "quick-xml",
  "rcgen",
