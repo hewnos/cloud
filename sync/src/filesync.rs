@@ -86,7 +86,8 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
     }
     let problems: Vec<Value> = run.report.problems.iter().take(100).map(|p| json!([p.file, p.reason.code()])).collect();
     run.tree.set_note("problems", problems.into());
-    if result.is_ok() {
+    // After any trouble the next run looks for files between two places.
+    if result.is_ok() && run.undone.is_empty() {
         run.tree.set_note("busy", Value::Null);
     }
     let saved = run.save();

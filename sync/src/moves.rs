@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::error::Side;
 use crate::files::Hash;
 use crate::plan::There;
-use crate::storage::EntryType;
+use crate::storage::{Entry, EntryType};
 use crate::tree::{Found, Here, Node, ROOT, Tree, What, passing, usable_here};
 
 /// `from` and `to` are paths on the side where it is to be done. With no
@@ -152,7 +152,9 @@ impl<'a> Places<'a> {
             let Some(entries) = self.there.listed.get(&folder) else { return Some(path.to_owned()) };
             at = tree.find(at, name)?;
             let its = tree.get(at)?;
-            match entries.get(name) {
+            // Without a number at least the type tells.
+            let same_type = |entry: &Entry| (entry.entry_type == EntryType::Folder) == matches!(its.what, What::Folder { .. });
+            match entries.get(name).filter(|entry| same_type(entry)) {
                 Some(entry) if its.id.is_none() || entry.id.is_none() || entry.id == its.id => {}
                 _ => {
                     let is_folder = matches!(node.what, What::Folder { .. });
@@ -176,7 +178,6 @@ impl<'a> Places<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::Entry;
     use crate::tree::{Stamp, Why};
 
     /// Paths that end with `/` are folders. A file is its contents, or its
@@ -301,6 +302,18 @@ mod tests {
         assert_eq!(found(&[("a/", "7"), ("a/1", "one@1")], &[("a/", "7"), ("a/1", "one@1")], &[("a/", "9"), ("a/in/", "0"), ("a/in/1", "1")]), ["here a/1 > a/in/1"]);
         // Two that would meet: the second waits for the next round.
         assert_eq!(found(&[("a/", "7"), ("a/1", "one@1"), ("f", "two@2")], &[("a/", "7"), ("a/1", "one@1"), ("f", "two@2")], &[("z/", "0"), ("z/1", "1"), ("z/f", "2")]), ["here a > z"]);
+    }
+
+    /// Made here a moment ago, so its number on the server is not known yet,
+    /// and somebody has put something of the other type there since.
+    #[test]
+    fn without_a_number() {
+        for (was, now_here, now_there) in [(&[("a/", "7"), ("a/1", "one@1")][..], &[("z/", "7"), ("z/1", "one@1")][..], ("a", "5")), (&[("a", "one@1")], &[("z", "one@1")], ("a/", "5"))] {
+            let mut tree = known(was);
+            let node = Node { id: None, ..tree.get(1).unwrap().clone() };
+            tree.set(1, node);
+            assert!(moves(&tree, &here(now_here), &there(&[now_there]), &HashSet::new()).iter().all(|m| m.number != 1));
+        }
     }
 
     #[test]

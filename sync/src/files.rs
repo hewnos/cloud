@@ -360,8 +360,16 @@ impl Place {
             Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => {}
             other => return Ok(other?),
         }
-        // By way of a hidden name: see `move_out`. If all stops between the
-        // two, `recover` puts it back.
+        // A folder never replaces anything but an empty one.
+        if from.symlink_metadata()?.is_dir() {
+            return match target.symlink_metadata() {
+                Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, target),
+                Err(e) => Err(e),
+            };
+        }
+        // A file by way of a hidden name: see `move_out`. If all stops
+        // between the two, `recover` puts it back. It does not know folders.
         let aside = self.moving(&[0; 32], file)?;
         move_out(&from, &aside)?;
         rename_new(&aside, &target).inspect_err(|_| drop(rename_new(&aside, &from)))

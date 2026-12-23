@@ -1230,6 +1230,21 @@ fn a_number_used_again() {
     quiet(&data, &a);
 }
 
+/// A folder made here, moved here, and a file with its old name there.
+#[test]
+fn a_new_folder_moved_and_its_name_taken() {
+    let (data, a) = start(&["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
+    a.sync();
+    a.write("p/1", "mine");
+    a.sync();
+    fs::rename(a.file("p"), a.file("q")).unwrap();
+    data.lock().unwrap().remove("p");
+    data.lock().unwrap().put("p", b"theirs");
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!((a.read("p"), a.read("q/1"), a.all().len()), ("theirs".into(), "mine".into(), 12));
+}
+
 /// The server does not move, or somebody is quicker.
 #[test]
 fn a_move_that_does_not_work() {
