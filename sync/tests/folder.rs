@@ -3176,7 +3176,7 @@ fn r5_requests_of_a_server_that_fails() {
     let r = a.sync_with(Answer::None);
     let n = data.lock().unwrap().requests;
     println!("{n} requests, {:?}", r.map(|r| r.problems.len()));
-    assert!(n < 200, "{n} requests in one sync, all failing");
+    assert!(n < 40, "{n} requests in one sync, all failing");
 }
 
 /// A server that gives items a name and a UID of its own.
@@ -3585,4 +3585,62 @@ fn r5_two_people_are_no_conflict() {
         assert_eq!((files, data.lock().unwrap().items.len()), (vec![card(here, "Anna"), card(there, "Zoe")], 2));
         assert_eq!(a.sync(), nothing());
     }
+}
+
+/// Two others in a file are no reason to remove the item that was in it.
+#[test]
+fn r5_several_others_in_a_known_file() {
+    let (data, a) = contacts();
+    for i in 0..5 {
+        data.lock().unwrap().put(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), "x"));
+    }
+    a.sync();
+    a.write("c0.vcf", &(card(Some("other"), "one") + &card(Some("another"), "two")));
+    let report = a.sync();
+    assert_eq!(report.problems, [Problem { file: "c0.vcf".into(), reason: ProblemReason::SeveralItems }]);
+    assert_eq!((report.removed_there.len(), data.lock().unwrap().items.len()), (0, 5));
+}
+
+/// A server that gives a new item another UID under the same name: it is
+/// the same item, and is not sent again.
+#[test]
+fn r5_a_new_uid_for_an_item_just_sent() {
+    let (data, a, _) = start(5);
+    a.sync();
+    a.write("lunch.ics", &event("lunch", "x"));
+    a.sync();
+    data.lock().unwrap().put("lunch.ics", &event("the server's own", "x"));
+    a.sync();
+    assert_eq!((data.lock().unwrap().items.len(), a.files().len(), a.text("lunch.ics")), (6, 6, event("the server's own", "x")));
+    assert_eq!(a.sync(), nothing());
+}
+
+/// What was written here is marked, so that it goes after the server's when
+/// there is too much.
+#[test]
+fn r5_versions_from_here_are_marked() {
+    let (data, a, _) = start(3);
+    a.sync();
+    a.write("e0.ics", &event("e0", "mine"));
+    a.sync();
+    a.sync();
+    for name in ["e0", "e1"] {
+        data.lock().unwrap().put(&format!("{name}.ics"), &event(name, "theirs"));
+    }
+    a.sync();
+    for replaced in replaced_files(&a.state()).unwrap() {
+        let group = replaced.copy.parent().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(group.ends_with("-mine"), fs::read_to_string(&replaced.copy).unwrap() == event("e0", "mine"), "{group}");
+    }
+}
+
+#[test]
+fn r5_reading_many_large_items() {
+    let (data, _, address) = start(0);
+    let names: Vec<String> = (0..60).map(|i| format!("e{i}.ics")).collect();
+    names.iter().for_each(|name| data.lock().unwrap().put(name, &event(name, &"x".repeat(10_000))));
+    let a = Computer::with(&address, Options { max_answer: 550_000, ..Options::default() });
+    assert_eq!(a.client.read(&a.collection, &names), Err(Error::TooLarge));
+    assert_eq!(a.client.read(&a.collection, &names[..50]).unwrap().len(), 50);
+    assert_eq!(a.sync().received.len(), 60);
 }
