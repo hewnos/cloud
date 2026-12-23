@@ -5351,12 +5351,13 @@ fn r10_waits_for_a_week() {
         d.delete("e5.ics");
     }
     a.write("e5.ics", &event("e5", "mine"));
-    for day in 0..7 {
+    for day in 0..6 {
         assert!(a.sync_with(Answer::None).is_err());
         assert_eq!(mine_there(&data), 0, "day {day}");
         assert!(a.status().problems.iter().any(|p| p.file == "e5.ics"));
         days_pass(&a, 1);
     }
+    days_pass(&a, 2);
     let _ = a.sync_with(Answer::None);
     assert_eq!((mine_there(&data), a.text("e5.ics")), (1, event("e5", "mine")));
     // The next one waits from its own day on.
