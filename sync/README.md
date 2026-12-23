@@ -43,9 +43,9 @@ What needs an answer first; until then nothing is done:
 - Many removals (`ManyRemovals`): all of two or more, more than half of three or more, more than a quarter of five or more, or fifty. Removals within a day count together. Also any removal here that the server did not name although it can, as after it was restored from a backup. `Answer::Remove` holds for the items in the question and no others. `Answer::Restore` holds for each item until it is back.
 - Another folder (`OtherFolder`): the folder has a small hidden file, `.hewn-sync`, with a number that the state has too. If it is missing, different or older, the drive may not be connected or the folder was put back from a backup. With `Answer::UseThisFolder` the two sides are compared anew and nothing is removed. Never answer that without asking: with a drive away it fills the empty place. The same answer takes over a folder that belongs to another collection (`FolderTaken`).
 
-- An item the server cannot give out is not replaced or removed there for a week, since nobody can say what would be lost. Until then it is in the problems (`not-delivered`).
+An item the server cannot give out is not replaced or removed there for a week after the first failure, since nobody can say what would be lost. Until then it is in the problems (`not-delivered`). After that an edit or a removal made here goes there, and the server's version goes without a copy. If its tag changed as well, it stays as it is and is reported until the server gives it out.
 
-What is left out is in `Report::problems` and `Status::problems`, and does not stop the rest: half a file, several contacts in one file, an item the server refuses or does not keep, a link in a file's place. Look at them besides `last_success`. Such items are tried again at each sync.
+What is left out is in `Report::problems` and `Status::problems`, and does not stop the rest: half a file, several contacts in one file, an item the server refuses or does not keep, a link in a file's place. Look at them besides `last_success`. Such items are tried again at each sync. After ten failures in a row a sync leaves the other items that failed before for the next time and ends with an error; each time others come first.
 
 On the disk:
 
@@ -94,6 +94,8 @@ Good to know:
 - Nextcloud and Radicale refuse a second item with the same UID (409).
 - Nextcloud takes a file with several contacts as one item; Radicale refuses it (400). This library does not send one.
 - Radicale changes the order of lines when it saves.
+- Items should keep their UID. Most servers see to that; this library makes the best of one that does not, but an item can be there twice, never lost: when a server changes or drops UIDs and the item is edited, here or elsewhere, or a conflict about it is settled with `Settle::Mine`.
+- A contact without a UID cannot always be told from a new one. It can be there twice when it was sent, the answer was lost and the file was renamed before the next sync, or when a file was moved over another one while the first was edited elsewhere. The same can happen with a UID when the server gave an item another name and cannot give it out just then.
 - A server whose tags only count can use a tag again after it was restored from a backup, for other contents. This library sees that only when the item is changed or removed here: then the server's version is read first and goes to `replaced_files`. Until that, or a change there, the two sides differ.
 
 ## For programs that use it
