@@ -1774,6 +1774,13 @@ impl Run<'_> {
 
     fn send_new(&mut self, file: &str, again: &mut Vec<String>) -> Result<()> {
         let Some((data, hash)) = self.sendable(file)? else { return Ok(()) };
+        // A known item was renamed to this since the run looked. The next run
+        // sees that it is no new one.
+        let moved = |known: &Known| known.hash == hash && known.file != file && matches!(self.place.look(&known.file), Ok(Look::Missing));
+        if self.state.items.values().any(moved) {
+            self.problem(file.to_owned(), ProblemReason::ChangedMeanwhile, None);
+            return Ok(());
+        }
         // A name that is always the same for this file, so that a run cut
         // short after sending finds the item again. The first may be taken
         // by an item that has another file here.
