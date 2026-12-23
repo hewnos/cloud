@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::dav::Client;
 use crate::error::{Error, Result, Side};
-use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, parent, rename_new, seconds, sync_folder_entry, write_mark};
+use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, parent, seconds, sync_folder_entry, write_mark};
 use crate::folder::{Answer, Conflict, KEEP_REMOVED, LastError, Problem, ProblemReason, Question, Report, Status, StoredProblem, about_one_item, clock_after, collection_id, lock, new_id, remove_own, server_problem, unusual, within};
 use crate::http::Cancel;
 use crate::moves::{Move, moves};
@@ -563,19 +563,10 @@ impl Run<'_> {
         // Open folders would go on under their old names.
         self.forget_room(&step.from)?;
         let ((from, old), (to, new)) = (split(&step.from), split(&step.to));
-        let old = match self.room(from) {
-            Ok(room) => room.place.folder.join(old),
-            Err(_) => return Ok(false),
-        };
-        let moved = self.room(to).and_then(|room| {
-            rename_new(&old, &room.place.folder.join(new))?;
-            room.place.has_changed();
-            Ok(())
-        });
-        if moved.is_ok() {
-            self.rooms[from].place.has_changed();
+        if self.room(from).is_err() || self.room(to).is_err() {
+            return Ok(false);
         }
-        Ok(moved.is_ok())
+        Ok(self.rooms[from].place.rename(old, &self.rooms[to].place, new).is_ok())
     }
 
     fn move_there(&mut self, step: &Move) -> Result<bool> {
@@ -1006,11 +997,10 @@ impl Run<'_> {
         self.forget_room(&step.path)?;
         let (folder, name) = split(&step.path);
         let moved = self.room(folder).and_then(|room| {
-            let base = &room.place.folder;
             for other in other_names(name) {
-                match rename_new(&base.join(name), &base.join(other)) {
+                match room.place.rename(name, &room.place, &other) {
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Ok(()) => return sync_folder_entry(base),
+                    Ok(()) => return room.place.settle_down(),
                     Err(e) => return Err(e),
                 }
             }

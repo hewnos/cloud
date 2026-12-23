@@ -250,7 +250,7 @@ impl Http {
     /// Up to the point where the answer's body begins.
     fn open(&self, url: &Url, call: &Call<'_>, out: Out<'_>) -> Result<(Response<ureq::Body>, Url)> {
         // ureq hides the password in its own lines, but not in this one.
-        if log::log_enabled!(target: "ureq_proto::util", log::Level::Trace) {
+        if ["ureq_proto", "ureq_proto::util"].iter().any(|target| log::log_enabled!(target: *target, log::Level::Trace)) {
             return Err(Error::PasswordInLog);
         }
         let mut url = url.clone();

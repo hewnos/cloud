@@ -3641,8 +3641,8 @@ fn r5_several_others_in_a_known_file() {
     assert_eq!((report.removed_there.len(), data.lock().unwrap().items.len()), (0, 5));
 }
 
-/// A server that gives a new item another UID under the same name: it is
-/// the same item, and is not sent again.
+/// A server that gives a new item another UID under the same name: it is not
+/// sent again. It may be somebody else's as well, so ours is a conflict.
 #[test]
 fn r5_a_new_uid_for_an_item_just_sent() {
     let (data, a, _) = start(5);
@@ -3652,6 +3652,7 @@ fn r5_a_new_uid_for_an_item_just_sent() {
     data.lock().unwrap().put("lunch.ics", &event("the server's own", "x"));
     a.sync();
     assert_eq!((data.lock().unwrap().items.len(), a.files().len(), a.text("lunch.ics")), (6, 6, event("the server's own", "x")));
+    assert_eq!(a.copies(), [event("lunch", "x")]);
     assert_eq!(a.sync(), nothing());
 }
 
@@ -3718,4 +3719,196 @@ fn r5_new_names_that_are_called_removed() {
     }
     assert_eq!(a.sync(), nothing());
     assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (6, 6));
+}
+
+// Found by the sixth review.
+
+fn replaced(a: &Computer) -> Vec<String> { replaced_files(&a.state()).unwrap().iter().map(|r| fs::read_to_string(&r.copy).unwrap()).collect() }
+
+/// Anna is made here and sent. Before the next sync the server is put back
+/// from a backup and somebody makes Zoe under the same name. Nobody removed
+/// Anna, and she was never seen on the server.
+#[test]
+fn r6_somebody_else_in_the_place_of_a_new_item() {
+    let (data, a) = contacts();
+    for n in ["p", "q", "r"] { data.lock().unwrap().put(&format!("{n}.vcf"), &card(Some(n), n)); }
+    a.sync(); a.sync();
+    let backup = { let d = data.lock().unwrap(); d.items.clone() };
+    a.write("contact.vcf", &card(Some("anna"), "Anna"));
+    a.sync();
+    { let mut d = data.lock().unwrap(); d.items = backup; d.put("contact.vcf", &card(Some("zoe"), "Zoe")); }
+    for _ in 0..3 { println!("{:?}", a.sync()); }
+    println!("files {:?}\nthere {:?}\nremoved {} replaced {}", a.files().keys(), there(&data), a.removed().len(), replaced(&a).len());
+    let anna = card(Some("anna"), "Anna");
+    assert!(a.files().values().any(|t| *t == anna) || a.removed().contains(&anna) || a.copies().contains(&anna), "Anna went without a word");
+}
+
+/// The same for ten at once: no question.
+#[test]
+fn r6_ten_new_items_replaced_unasked() {
+    let (data, a) = contacts();
+    a.sync();
+    for i in 0..10 { a.write(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), &format!("mine {i}"))); }
+    a.sync();
+    { let mut d = data.lock().unwrap(); d.items.clear(); for i in 0..10 { d.put(&format!("c{i}.vcf"), &card(Some(&format!("z{i}")), &format!("theirs {i}"))); } }
+    let r = a.sync_with(Answer::None);
+    println!("{r:?} removed {} replaced {}", a.removed().len(), replaced(&a).len());
+    assert!(r.is_err() || a.files().len() == 20 || a.copies().len() == 10, "ten contacts replaced here, unasked");
+}
+
+/// Ten contacts with UIDs, replaced on the server by ten others without.
+#[test]
+fn r6_ten_without_uid_on_the_server() {
+    let (data, a) = contacts();
+    for i in 0..10 { data.lock().unwrap().put(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), &format!("old {i}"))); }
+    a.sync(); a.sync();
+    for i in 0..10 { data.lock().unwrap().put(&format!("c{i}.vcf"), &card(None, &format!("others {i}"))); }
+    let r = a.sync_with(Answer::None);
+    println!("{r:?} removed {} replaced {}", a.removed().len(), replaced(&a).len());
+    assert!(r.is_err(), "ten contacts replaced here, unasked");
+}
+
+/// The server gives out half an item, cut off within its UID.
+#[test]
+fn r6_half_an_item_removes_the_whole_one() {
+    let (data, a, _) = start(8);
+    a.sync(); a.sync();
+    let whole = event("e0", "first");
+    let cut = whole.find("UID:e0").unwrap() + 5;
+    data.lock().unwrap().put("e0.ics", &whole[..cut]);
+    println!("{:?}\n{:?}", a.try_sync(false), a.files().keys());
+    assert!(a.file("e0.ics").exists(), "the good file went, and nothing came for it");
+}
+
+/// The server gives ten broken items: only the question is in the way.
+#[test]
+fn r6_two_half_items_a_day() {
+    let (data, a, _) = start(40);
+    a.sync(); a.sync();
+    for i in 0..9 { data.lock().unwrap().put(&format!("e{i}.ics"), "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e"); }
+    println!("{:?}", a.try_sync(false).map(|r| (r.removed_here, r.problems.len())));
+    assert_eq!(a.files().len(), 40);
+}
+
+/// A file system without "rename only if free" (NFS): the person saves the
+/// file between the second name and the end of the first.
+#[test]
+fn r6_saved_between_link_and_unlink_removing() { r6_race(true); }
+#[test]
+fn r6_saved_between_link_and_unlink_replacing() { r6_race(false); }
+fn r6_race(remove: bool) {
+    use std::os::unix::fs::MetadataExt;
+    let (data, a, address) = start(8);
+    a.sync(); a.sync();
+    if remove { data.lock().unwrap().delete("e0.ics"); } else { data.lock().unwrap().put("e0.ics", &event("e0", "theirs")); }
+    let mut s = std::process::Command::new("strace");
+    s.args(["-f", "-qq", "-o", "/dev/null", "-e", "trace=unlink,renameat2", "-e", "inject=renameat2:error=EINVAL", "-e", "inject=unlink:delay_enter=700000"]);
+    s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+    s.env("R3_BASE", &a.base).env("R3_ADDRESS", &address).env("R3_DO", "sync").stdout(std::process::Stdio::piped());
+    let child = s.spawn().unwrap();
+    let edit = event("e0", "an hour of work");
+    fs::write(a.base.join("new"), &edit).unwrap();
+    let begun = std::time::Instant::now();
+    let mut done = false;
+    while begun.elapsed().as_secs() < 40 && !done {
+        let ino = fs::symlink_metadata(a.file("e0.ics")).map(|m| m.ino()).ok();
+        let twice = fs::read_dir(a.folder()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tmp") && e.metadata().ok().map(|m| m.ino()) == ino && ino.is_some());
+        if twice { fs::rename(a.base.join("new"), a.file("e0.ics")).unwrap(); done = true; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let out = child.wait_with_output().unwrap();
+    println!("{done} {}", String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains("child: ")).unwrap_or("-"));
+    // With a plain move there are never two names, and nothing to try.
+    if !done { return; }
+    let mut all = everywhere(&a, &data); all.extend(replaced(&a));
+    all.extend(fs::read_dir(a.folder()).unwrap().flatten().filter_map(|e| fs::read_to_string(e.path()).ok()));
+    assert!(has(&all, &edit), "the edit saved meanwhile is nowhere");
+}
+
+
+/// The version the server has cannot be read just now, and its tag is one
+/// used twice: the update goes out all the same.
+#[test]
+fn r6_a_tag_used_twice_and_not_readable() {
+    let (data, a, _) = start(10);
+    a.sync();
+    let old = data.lock().unwrap().items.clone();
+    a.write("e0.ics", &event("e0", "mine, yesterday"));
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); d.items = old; d.count = 10; d.log.truncate(10); d.put("e0.ics", &event("e0", "an hour of somebody else's work")); }
+    a.sync();
+    data.lock().unwrap().poison = Some("e0.ics".into());
+    a.write("e0.ics", &event("e0", "mine, today"));
+    println!("{:?}", a.sync());
+    let mut all = everywhere(&a, &data); all.extend(replaced(&a));
+    assert!(has(&all, &event("e0", "an hour of somebody else's work")), "overwritten on the server without a copy");
+}
+
+/// Ten thousand removed files are kept. From then on nothing else is.
+#[test]
+fn r6_many_removed_files_push_out_everything_else() {
+    let (data, a, _) = start(3);
+    a.sync(); a.sync();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let base = a.base.join("state/calendar.json.removed");
+    for i in 0..10_000 { let g = base.join(format!("{now}-{i:016x}")); fs::create_dir_all(&g).unwrap(); fs::write(g.join(format!("old{i}.ics")), "x").unwrap(); }
+    a.write("e0.ics", &event("e0", "mine"));
+    data.lock().unwrap().put("e0.ics", &event("e0", "theirs"));
+    let r = a.sync();
+    settle(&a.folder(), &a.state(), &r.conflicts[0], Settle::Theirs).unwrap();
+    let before = replaced(&a).len();
+    let began = std::time::Instant::now();
+    a.sync();
+    println!("kept {before} -> {} after the next sync ({:?}); {:?}", replaced(&a).len(), began.elapsed(), a.status().copies_dropped);
+    assert!(has(&replaced(&a), &event("e0", "mine")), "the copy set aside a moment ago is gone");
+}
+
+
+
+/// The fifth review's test of a server that gives names and UIDs of its own,
+/// with a day between two syncs.
+#[test]
+fn r6_own_names_and_own_uids_day_by_day() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().own_names = true;
+    a.sync();
+    a.write("lunch.ics", &event("lunch", "x"));
+    for _ in 0..12 {
+        a.sync();
+        for (n, i) in data.lock().unwrap().items.iter_mut() { if n.starts_with("srv") { i.1 = i.1.replace("UID:lunch", &format!("UID:{n}")); } }
+        a.change_state(|s| for i in s["items"].as_object_mut().unwrap().values_mut() { if let Some(t) = i["tried"].as_u64() { i["tried"] = (t - 86_400).into(); } });
+    }
+    assert!(there(&data).len() <= 7);
+}
+
+/// A folder has the place of a file whose item is another one's now, and the
+/// server fails when it is asked for the name that stands in the state.
+#[test]
+fn r6_a_lost_name_stays_a_problem() {
+    let (data, a, _) = start(8);
+    a.sync(); a.sync();
+    data.lock().unwrap().put("e0.ics", &event("other", "x"));
+    data.lock().unwrap().poisons = vec!["\u{1}e0.ics".into()];
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    fs::create_dir(a.file("e0.ics")).unwrap();
+    println!("{:?}", a.sync());
+    fs::remove_dir(a.file("e0.ics")).unwrap();
+    for _ in 0..3 { println!("{:?}", a.sync()); }
+    assert!(a.sync().problems.is_empty());
+}
+
+/// Anna comes back beside Zoe when the person says so.
+#[test]
+fn r6_anna_comes_back_beside_zoe() {
+    let (data, a) = contacts();
+    a.sync();
+    a.write("contact.vcf", &card(Some("anna"), "Anna"));
+    a.sync();
+    data.lock().unwrap().put("contact.vcf", &card(Some("zoe"), "Zoe"));
+    let conflicts = a.sync().conflicts;
+    settle(&a.folder(), &a.state(), &conflicts[0], Settle::Mine).unwrap();
+    a.sync();
+    let there = on_the_server(&data);
+    assert_eq!((there.len(), &there["anna"], &there["zoe"]), (2, &card(Some("anna"), "Anna"), &card(Some("zoe"), "Zoe")));
+    assert_eq!((a.files().len(), a.sync()), (2, nothing()));
 }
