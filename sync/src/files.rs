@@ -390,17 +390,19 @@ impl Place {
     /// the ten latest versions that came from the server, and so much of
     /// removed and of replaced files, each by itself: many of one must not
     /// push out the other. The oldest go first, and those written on this
-    /// computer after the server's. Whether any went for the second reason.
+    /// computer after the server's. What was removed within a day stays in
+    /// any case. Whether any went for the second reason.
     pub fn trim(&self) -> bool {
         // Both, whatever the first says.
-        self.trim_one(&self.removed, usize::MAX) | self.trim_one(&self.replaced, 10)
+        self.trim_one(&self.removed, usize::MAX, seconds().saturating_sub(24 * 60 * 60)) | self.trim_one(&self.replaced, 10, u64::MAX)
     }
 
-    fn trim_one(&self, base: &Path, versions: usize) -> bool {
+    /// `until`: what was put there later stays.
+    fn trim_one(&self, base: &Path, versions: usize, until: u64) -> bool {
         let mut all = Vec::new();
         for group in fs::read_dir(base).into_iter().flatten().flatten() {
             let name = group.file_name().to_string_lossy().into_owned();
-            let Some(at) = removed_at(&name) else { continue };
+            let Some(at) = removed_at(&name).filter(|at| *at < until) else { continue };
             for file in fs::read_dir(group.path()).into_iter().flatten().flatten() {
                 all.push((name.ends_with(MINE), at, file.metadata().map_or(0, |m| m.len()), file.file_name(), file.path()));
             }
@@ -774,7 +776,12 @@ mod tests {
         assert!(place.trim());
         assert_eq!((left(&place.replaced), left(&place.removed).len()), ((22..35).collect(), 5));
         place.most = (1000, 5 * 4);
+        (0..9).for_each(|n| keep(&place.removed, seconds(), "", &format!("today{n}")));
         assert!(place.trim() && !place.trim());
+        let (today, before) = left(&place.removed).into_iter().partition::<Vec<u64>, _>(|at| *at > 100);
+        assert_eq!((today.len(), before), (9, vec![3, 4]));
+        fs::remove_dir_all(&place.removed).unwrap();
+        [3, 4].into_iter().for_each(|at| keep(&place.removed, at, "", "a.ics"));
         assert_eq!((left(&place.replaced), left(&place.removed)), (vec![33, 34], vec![3, 4]));
         // The same version is kept once.
         place.keep_version("a.ics", b"theirs").unwrap();

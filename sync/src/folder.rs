@@ -57,6 +57,10 @@ const KEEP_REMOVED: u64 = 30 * 24 * 60 * 60;
 /// get one more each time.
 const TRIES: u32 = 5;
 const MONTH: u64 = 30 * DAY;
+/// What the server cannot give out is not replaced or removed there for so
+/// long: nobody knows what it is. After that it goes, or a person could never
+/// be rid of a broken item.
+const WEEK: u64 = 7 * DAY;
 const DAY: u64 = 24 * 60 * 60;
 /// So many failures in a row are not about single items.
 const FAILURES: usize = 10;
@@ -292,6 +296,9 @@ struct State {
     /// Since when the clock has run without a jump, and its last time.
     clock: (u64, u64),
     copies_dropped: Option<u64>,
+    /// Items with a change here that the server cannot give out, and since
+    /// when. The others are asked for first.
+    unread: BTreeMap<String, u64>,
 }
 
 /// Syncs `folder` with `collection` once. The state goes to `state`, a file
@@ -627,6 +634,12 @@ fn with_uid(data: &[u8], uid: &str) -> Vec<u8> {
     out
 }
 
+/// Whether two versions of an item differ in nothing but the UID.
+fn same_but_uid(a: &[u8], b: &[u8]) -> bool {
+    let without = |data: &[u8]| hash(&with_uid(data, "").split_inclusive(|b| *b == b'\n').filter(|line| *line != b"UID:\r\n").collect::<Vec<_>>().concat());
+    without(a) == without(b)
+}
+
 /// What happened to an item on the server since the last time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum There {
@@ -856,10 +869,11 @@ impl Run<'_> {
         let removals = rest.iter().position(|(_, there, here)| (*there, here) == (There::Same, &Here::Gone)).unwrap_or(rest.len());
         let removals = rest.split_off(removals);
         if !self.collection.read_only {
-            let over: Vec<String> = rest.iter().chain(&removals).filter(|(_, there, here)| *there == There::Same && *here != Here::Same).map(|(name, _, _)| name.clone()).collect();
-            let (theirs, unread) = self.peek(&over)?;
-            self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
-            self.unreadable = unread;
+            let mut over: Vec<String> = rest.iter().chain(&removals).filter(|(_, there, here)| *there == There::Same && *here != Here::Same).map(|(name, _, _)| name.clone()).collect();
+            // Those that failed before come last, or they would keep the
+            // others from their turn each time.
+            over.sort_by_key(|name| self.state.unread.contains_key(name));
+            self.look_at_theirs(&over)?;
         }
         for (name, there, here) in rest {
             match (there, here) {
@@ -910,6 +924,39 @@ impl Run<'_> {
             return Err(e);
         }
         if self.no_room { Err(Error::ServerFull) } else { Ok(()) }
+    }
+
+    /// Reads what the server has where this run will write or remove.
+    fn look_at_theirs(&mut self, over: &[String]) -> Result<()> {
+        let now = seconds();
+        let (theirs, unread) = self.peek(over)?;
+        self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
+        let before = std::mem::take(&mut self.state.unread);
+        for name in over.iter().filter(|name| !self.theirs.contains_key(*name)) {
+            let mut since = now;
+            if unread.not_asked.contains(name) {
+                if let Some(before) = before.get(name) {
+                    self.state.unread.insert(name.clone(), *before);
+                }
+            } else {
+                // A time still to come is from a clock that was wrong.
+                since = before.get(name).copied().filter(|since| *since <= now).unwrap_or(now);
+                self.state.unread.insert(name.clone(), since);
+                if !unread.failed.contains(name) {
+                    // Left out without a word: gone, or not given out. The
+                    // whole list tells.
+                    self.state.last_whole_list = LIST_WANTED;
+                }
+            }
+            if now - since <= WEEK {
+                self.unreadable.insert(name.clone());
+            }
+        }
+        // As in `receive`: not about single items any more.
+        if let Some(e) = unread.gave_up {
+            self.trouble = Some(e);
+        }
+        Ok(())
     }
 
     /// Notes with each item what the person answered, before anything can
@@ -1116,6 +1163,13 @@ impl Run<'_> {
         let changed = |name: &&String| listing.there.get(*name) == Some(&There::Changed);
         // First those that are known: they may show that others are gone.
         let known: Vec<String> = items.keys().filter(changed).cloned().collect();
+        // Not somebody else's: the server gave it another UID or took it
+        // away. Or it took it away while an edit waits here; then `keep`
+        // makes a conflict of the two, and there is still one item.
+        let stays = |place: &Place, known: &Known, item: &Peek| match place.look(&known.file) {
+            Ok(Look::File { hash, data }) => item.uid.is_none() && hash != known.hash || data.zip(item.data.as_ref()).is_some_and(|(ours, theirs)| same_but_uid(&ours, theirs)),
+            _ => false,
+        };
         let mut new = Vec::new();
         for item in self.peek(&known)?.0 {
             let Some(known) = self.state.items.get_mut(&item.name) else { continue };
@@ -1125,7 +1179,7 @@ impl Run<'_> {
             if known.is_still(&item) && (item.hash == known.hash || !files.contains_key(&known.file)) {
                 known.found(&item);
                 listing.there.remove(&item.name);
-            } else if known.seen && item.whole && known.uid.is_some() && known.uid != item.uid {
+            } else if known.seen && item.whole && known.uid.is_some() && known.uid != item.uid && !stays(&self.place, known, &item) {
                 gone.push(item.name.clone());
                 new.push(item);
             } else {
@@ -1133,7 +1187,7 @@ impl Run<'_> {
             }
         }
         let unknown: Vec<String> = listing.there.keys().filter(|name| !gone.is_empty() && !self.state.items.contains_key(*name)).cloned().collect();
-        let (read, _) = self.peek(&unknown)?;
+        let read = self.peek(&unknown)?.0;
         self.unread = unknown.len() > read.len();
         new.extend(read);
 
@@ -1174,10 +1228,10 @@ impl Run<'_> {
     }
 
     /// Reads items without keeping them. With them come the names of those
-    /// that could not be read; `receive` says why. The contents come along as long as they are
+    /// for which the server failed; `receive` says why. The contents come along as long as they are
     /// not too much for the memory.
-    fn peek(&self, names: &[String]) -> Result<(Vec<Peek>, HashSet<String>)> {
-        let (mut found, mut failed) = (Vec::new(), HashSet::new());
+    fn peek(&self, names: &[String]) -> Result<(Vec<Peek>, Unread)> {
+        let (mut found, mut unread) = (Vec::new(), Unread::default());
         let mut room = 32_usize << 20;
         let mut add = |items: Vec<Item>| {
             for i in items {
@@ -1190,7 +1244,7 @@ impl Run<'_> {
         let mut failures = 0;
         for part in names.chunks(SAVE_EVERY) {
             if failures >= FAILURES {
-                failed.extend(part.iter().cloned());
+                unread.not_asked.extend(part.iter().cloned());
                 continue;
             }
             match self.client.read(self.collection, part) {
@@ -1200,7 +1254,7 @@ impl Run<'_> {
                     for name in part {
                         // Not about the items any more.
                         if failures >= FAILURES {
-                            failed.insert(name.clone());
+                            unread.not_asked.insert(name.clone());
                             continue;
                         }
                         match self.client.read(self.collection, std::slice::from_ref(name)) {
@@ -1209,8 +1263,11 @@ impl Run<'_> {
                                 failures = 0;
                             }
                             Err(e) if about_one_item(&e) => {
-                                failed.insert(name.clone());
+                                unread.failed.insert(name.clone());
                                 failures += usize::from(e != Error::TooLarge);
+                                if failures >= FAILURES {
+                                    unread.gave_up = Some(e);
+                                }
                             }
                             Err(e) => return Err(e),
                         }
@@ -1218,7 +1275,9 @@ impl Run<'_> {
                 }
             }
         }
-        Ok((found, failed))
+        // The last ones: nothing was left undone.
+        unread.gave_up = unread.gave_up.filter(|_| !unread.not_asked.is_empty());
+        Ok((found, unread))
     }
 
     fn block(&self) -> &'static str {
@@ -1502,7 +1561,8 @@ impl Run<'_> {
             let less = matches!(&look, Look::File { data: Some(old), .. } if Shape::of(old, self.block()).parts > shape.parts);
             // Perhaps somebody else's, or the server gave it another UID:
             // they look the same, so both stay.
-            let another = |k: &Known| k.uid.is_some() && k.uid != row.uid;
+            let alike = matches!(&look, Look::File { data: Some(old), .. } if same_but_uid(old, &item.data));
+            let another = |k: &Known| k.uid.is_some() && k.uid != row.uid && !alike;
             if unseen.is_some_and(|k| less || !just_sent && (k.etag.is_empty() || another(k))) {
                 synced.clear();
             }
@@ -1875,6 +1935,15 @@ fn within(time: u64, length: u64) -> bool {
     seconds().checked_sub(time).is_some_and(|age| age <= length)
 }
 
+/// Items `peek` could not bring.
+#[derive(Default)]
+struct Unread {
+    failed: HashSet<String>,
+    /// After so many failures the rest was not tried.
+    not_asked: HashSet<String>,
+    gave_up: Option<Error>,
+}
+
 /// An item on the server, with its contents if there was room.
 struct Peek {
     name: String,
@@ -1987,6 +2056,7 @@ impl State {
             server: Removed::default(),
             clock: (0, 0),
             copies_dropped: None,
+            unread: BTreeMap::new(),
         }
     }
 
@@ -2017,6 +2087,7 @@ impl State {
         state.names_removals = json["names_removals"] == true;
         state.last_success = json["last_success"].as_u64();
         state.copies_dropped = json["copies_dropped"].as_u64();
+        state.unread = json["unread"].as_object().into_iter().flatten().filter_map(|(name, since)| Some((name.clone(), since.as_u64()?))).collect();
         state.clock = (json["clock"]["since"].as_u64().unwrap_or(0), json["clock"]["last"].as_u64().unwrap_or(0));
         state.last_error = text(&json["last_error"]["code"]).zip(json["last_error"]["at"].as_u64());
         let asked = &json["question"];
@@ -2101,6 +2172,7 @@ impl State {
             "last_success": self.last_success,
             "clock": { "since": self.clock.0, "last": self.clock.1 },
             "copies_dropped": self.copies_dropped,
+            "unread": self.unread,
             "last_error": error,
             "question": question,
             "problems": problems,
@@ -2121,6 +2193,8 @@ mod tests {
         let item = b"BEGIN:VCALENDAR\r\nUID:long\r\n er\r\nSUMMARY:UID:x \xe9\r\n folded\r\nUID;X=1:long\r\n\ter\r\nEND:VCALENDAR\r\n";
         let new = b"BEGIN:VCALENDAR\r\nUID:n\r\nSUMMARY:UID:x \xe9\r\n folded\r\nUID:n\r\nEND:VCALENDAR\r\n";
         assert_eq!(with_uid(item, "n"), new);
+        let without = b"BEGIN:VCALENDAR\nSUMMARY:UID:x \xe9\n folded\nEND:VCALENDAR\n";
+        assert!(same_but_uid(item, new) && same_but_uid(item, without) && !same_but_uid(item, b"BEGIN:VCALENDAR\r\nUID:n\r\nEND:VCALENDAR\r\n"));
     }
 
     #[test]
