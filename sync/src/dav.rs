@@ -78,6 +78,17 @@ impl Client {
         &self.http.options
     }
 
+    /// For an account made with [`BrowserSignIn`](crate::BrowserSignIn):
+    /// makes the server forget the app password. Call it when the account
+    /// is removed. If it fails, tell the person that the password can be
+    /// taken back in Nextcloud's security settings. A person's own password
+    /// is never affected: Nextcloud answers `Forbidden`.
+    pub fn revoke_app_password(&self) -> Result<()> {
+        let url = self.http.home().join("ocs/v2.php/core/apppassword").map_err(|_| Error::Address("it is not a web address"))?;
+        let call = Call { method: "DELETE", headers: vec![("OCS-APIRequest", "true".to_owned())], body: Vec::new() };
+        check(self.http.send(&url, &call)?.status)
+    }
+
     /// Finds the account's calendars and address books.
     pub fn collections(&self) -> Result<Vec<Collection>> {
         let mut homes: Vec<Url> = Vec::new();

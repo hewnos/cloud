@@ -152,6 +152,37 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// A short word for each error that stays the same between versions, to
+    /// store and to pick translated words by.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Address(_) => "address",
+            Self::NotEncrypted { .. } => "not-encrypted",
+            Self::OtherHost { .. } => "other-host",
+            Self::Certificate(_) => "certificate",
+            Self::SignInRefused => "sign-in-refused",
+            Self::SignInMethod => "sign-in-method",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not-found",
+            Self::ChangedOnServer => "changed-on-server",
+            Self::NothingToSync => "nothing-to-sync",
+            Self::Busy { .. } => "busy",
+            Self::ServerFull => "server-full",
+            Self::Unreachable { .. } => "unreachable",
+            Self::TimedOut { .. } => "timed-out",
+            Self::Cancelled => "cancelled",
+            Self::TooLarge => "too-large",
+            Self::BadAnswer(_) => "bad-answer",
+            Self::Status(_) => "status",
+            Self::ManyRemovals { .. } => "many-removals",
+            Self::AlreadyRunning => "already-running",
+            Self::Disk(_) => "disk",
+            Self::State(_) => "state",
+        }
+    }
+}
+
 impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {

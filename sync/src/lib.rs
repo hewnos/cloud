@@ -8,6 +8,7 @@
 mod address;
 mod dav;
 mod error;
+mod folder;
 mod http;
 mod login;
 mod tls;
@@ -15,5 +16,6 @@ mod xml;
 
 pub use dav::{Changes, Client, Collection, CollectionType, Item, Listed};
 pub use error::{CertificateProblem, CertificateReason, Error, Fingerprint, Result, Side};
+pub use folder::{Conflict, LastError, Problem, ProblemReason, Question, Removals, Report, Settle, Status, conflicts, settle, status, stop_syncing, sync_folder};
 pub use http::{Cancel, Options, Secret};
 pub use login::{BrowserSignIn, SignedIn};

@@ -51,8 +51,9 @@ impl BrowserSignIn {
         self.page.as_str()
     }
 
-    /// Asks whether the person has finished; `None`: not yet. Ask every few
-    /// seconds; the server gives up after twenty minutes. The answer comes
+    /// Asks whether the person has finished; `None`: not yet, or they closed
+    /// the page: Nextcloud does not tell the two apart, so offer a way to
+    /// stop waiting. Ask every few seconds; the server gives up after twenty minutes. The answer comes
     /// only once, so store it at once.
     pub fn finished(&self) -> Result<Option<SignedIn>> {
         // The token is made of letters and digits; anything else is encoded.

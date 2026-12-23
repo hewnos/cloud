@@ -164,3 +164,17 @@ fn browser_sign_in_starts_and_waits() {
     assert!(sign_in.finished().unwrap().is_none());
     assert!(BrowserSignIn::start(RADICALE, options()).is_err());
 }
+
+/// An app password from Nextcloud's own command, handed over in the
+/// environment, is revoked and then no longer works.
+#[test]
+fn an_app_password_is_taken_back() {
+    let Ok(password) = std::env::var("HEWN_SYNC_APP_PASSWORD") else { return };
+    let own = client(NEXTCLOUD);
+    assert_eq!(own.revoke_app_password().unwrap_err(), Error::Forbidden);
+    let app = Client::new(NEXTCLOUD, USER, &Secret::new(password), options()).unwrap();
+    app.collections().unwrap();
+    app.revoke_app_password().unwrap();
+    assert_eq!(app.collections().unwrap_err(), Error::SignInRefused);
+    own.collections().unwrap();
+}
