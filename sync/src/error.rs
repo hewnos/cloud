@@ -18,8 +18,8 @@ pub enum Error {
     /// person, then add `offered` to [`Options::also_allowed`](crate::Options)
     /// and try again.
     OtherHost { asked: String, offered: String },
-    /// The server's certificate is not trusted. Ask the person, then add the
-    /// fingerprint to [`Options::trusted_certificates`](crate::Options).
+    /// The server's certificate is not trusted. Ask the person, then add its
+    /// host and fingerprint to [`Options::trusted_certificates`](crate::Options).
     Certificate(Box<CertificateProblem>),
     /// The server did not accept the name and password.
     SignInRefused,
@@ -72,6 +72,16 @@ pub struct CertificateProblem {
     /// The names the certificate is made out to, as the server claims them.
     pub names: Vec<String>,
     pub reason: CertificateReason,
+}
+
+/// A certificate the person agreed to, for the host they were asked about
+/// and no other. It stays good when it expires: what counts is that it is
+/// this very certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedCertificate {
+    /// [`CertificateProblem::host`]
+    pub host: String,
+    pub fingerprint: Fingerprint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

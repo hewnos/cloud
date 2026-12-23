@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 percent-encoding = "2"
 quick-xml = { version = "0.42", default-features = false }
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }

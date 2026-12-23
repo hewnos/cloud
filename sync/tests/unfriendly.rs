@@ -105,7 +105,7 @@ fn answers_have_a_limit() {
 fn a_list_that_never_ends_is_left() {
     let (address, _) = server(|_| list("<d:response><d:href>/cal/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response><d:sync-token>same</d:sync-token>"));
     let changes = client(&address, options()).changes(&calendar(&address), Some("same"));
-    assert!(changes.is_ok_and(|c| matches!(c, Changes::Everything { items, token: None } if items.is_empty())));
+    assert!(changes.is_ok_and(|c| matches!(c, Changes::Everything { items, token: None, .. } if items.is_empty())));
 }
 
 #[test]
@@ -163,18 +163,21 @@ fn errors_hold_no_secrets() {
     }
 }
 
-#[test]
-fn a_certificate_nobody_vouches_for() {
+fn tls_server(certificate: &rcgen::Certificate, key: &rcgen::KeyPair) -> (String, Seen) {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    let made = rcgen::generate_simple_self_signed(vec!["home.example".to_owned(), "nas.example".to_owned()]).unwrap();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![made.cert.der().clone()], key)
-        .unwrap();
-    let config = Arc::new(config);
+    #[derive(Debug)]
+    struct Always(Arc<rustls::sign::CertifiedKey>);
+    impl rustls::server::ResolvesServerCert for Always {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let key = provider.key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))).unwrap();
+    // Not checked to belong together: a thief has no key.
+    let both = rustls::sign::CertifiedKey::new(vec![certificate.der().clone()], key);
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap().with_no_client_auth();
+    let config = Arc::new(config.with_cert_resolver(Arc::new(Always(Arc::new(both)))));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("https://{}", listener.local_addr().unwrap());
     let seen = Seen::default();
@@ -185,6 +188,43 @@ fn a_certificate_nobody_vouches_for() {
             answer(tls, &log, &|_| reply("401 Unauthorized", "", ""));
         }
     });
+    (address, seen)
+}
+
+#[test]
+fn a_stolen_certificate_without_its_key() {
+    let made = rcgen::generate_simple_self_signed(vec!["home.example".to_owned()]).unwrap();
+    let fingerprint = Fingerprint(<sha2::Sha256 as sha2::Digest>::digest(made.cert.der()).into());
+    let (address, seen) = tls_server(&made.cert, &rcgen::KeyPair::generate().unwrap());
+    let agreed = Options { trusted_certificates: vec![TrustedCertificate { host: "127.0.0.1".into(), fingerprint }], ..options() };
+    assert!(client(&address, agreed).collections().is_err());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_certificate_made_with_openssl_req() {
+    let mut wanted = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    wanted.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let (address, _) = tls_server(&wanted.self_signed(&key).unwrap(), &key);
+    let Error::Certificate(problem) = client(&address, options()).collections().unwrap_err() else { panic!() };
+    assert_eq!(problem.reason, CertificateReason::UnknownIssuer);
+}
+
+#[test]
+fn a_sign_in_whose_server_calls_itself_something_else() {
+    let (address, _) = server(|request| match request.starts_with("post /poll") {
+        true => reply("200 OK", "", r#"{"server":"https://old-name.example","loginName":"anna","appPassword":"x"}"#),
+        false => reply("200 OK", "", r#"{"login":"/login","poll":{"token":"t0ken","endpoint":"/poll"}}"#),
+    });
+    let done = BrowserSignIn::start(&address, options()).unwrap().finished().unwrap().unwrap();
+    assert_eq!((done.address, done.user.as_str()), (format!("{address}/"), "anna"));
+}
+
+#[test]
+fn a_certificate_nobody_vouches_for() {
+    let made = rcgen::generate_simple_self_signed(vec!["home.example".to_owned(), "nas.example".to_owned()]).unwrap();
+    let (address, seen) = tls_server(&made.cert, &made.signing_key);
 
     let Error::Certificate(problem) = client(&address, options()).collections().unwrap_err() else { panic!() };
     assert_eq!(problem.reason, CertificateReason::UnknownIssuer);
@@ -194,11 +234,14 @@ fn a_certificate_nobody_vouches_for() {
     assert!(seen.lock().unwrap().is_empty());
 
     // Another certificate's fingerprint does not help.
-    let other = Options { trusted_certificates: vec![Fingerprint([7; 32])], ..options() };
-    assert!(matches!(client(&address, other).collections().unwrap_err(), Error::Certificate(_)));
+    // Nor does this one's for another host.
+    for (host, fingerprint) in [("127.0.0.1", Fingerprint([7; 32])), ("home.example", problem.fingerprint)] {
+        let other = Options { trusted_certificates: vec![TrustedCertificate { host: host.into(), fingerprint }], ..options() };
+        assert!(matches!(client(&address, other).collections().unwrap_err(), Error::Certificate(_)));
+    }
 
     let shown = problem.fingerprint.to_string();
-    let agreed = Options { trusted_certificates: vec![Fingerprint::parse(&shown).unwrap()], ..options() };
+    let agreed = Options { trusted_certificates: vec![TrustedCertificate { host: problem.host.clone(), fingerprint: Fingerprint::parse(&shown).unwrap() }], ..options() };
     assert_eq!(client(&address, agreed).collections().unwrap_err(), Error::SignInRefused);
     assert!(seen.lock().unwrap()[0].contains("authorization: basic"));
 }

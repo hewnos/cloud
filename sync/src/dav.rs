@@ -2,6 +2,8 @@
 //! CalDAV (RFC 4791), CardDAV (RFC 6352) and collection sync (RFC 6578):
 //! finding what an account has, and reading and writing single items.
 
+use std::time::Instant;
+
 use url::Url;
 
 use crate::address::{self, folder, item, name_in, same_place, usable_name};
@@ -54,12 +56,16 @@ pub struct Item {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Changes {
-    /// What changed since the token that was given.
-    Since { changed: Vec<Listed>, removed: Vec<String>, token: String },
+    /// What changed since the token that was given. Look with
+    /// [`Client::still_there`] before believing that an item is gone.
+    Since { changed: Vec<Listed>, removed: Vec<String>, token: String, skipped: usize },
     /// The whole list: asked for the first time, the server has forgotten
     /// the token, or it knows no tokens (then `token` is `None`). An item
-    /// that is missing here is no longer on the server.
-    Everything { items: Vec<Listed>, token: Option<String> },
+    /// that is missing here is most likely gone; look as above.
+    ///
+    /// `skipped`, in both: items whose names cannot be used, for example
+    /// with control characters.
+    Everything { items: Vec<Listed>, token: Option<String>, skipped: usize },
 }
 
 /// One account on one server. Calls block; use it from a thread of its own.
@@ -205,16 +211,8 @@ impl Client {
                 // A server restored from a backup counts from an earlier
                 // point. Nextcloud then takes a token from the future, says
                 // that nothing changed and gives a new token.
-                Ok((changed, removed, next)) if changed.is_empty() && removed.is_empty() && next != token => {}
-                Ok((mut changed, mut removed, token)) => {
-                    // Nextcloud calls an item removed when it was removed
-                    // and then made again under its name, so look first.
-                    for alive in self.read(collection, &removed)? {
-                        removed.retain(|r| *r != alive.name);
-                        changed.push(Listed { name: alive.name, etag: alive.etag });
-                    }
-                    return Ok(Changes::Since { changed, removed, token });
-                }
+                Ok((changed, removed, next, 0)) if changed.is_empty() && removed.is_empty() && next != token => {}
+                Ok((changed, removed, token, skipped)) => return Ok(Changes::Since { changed, removed, token, skipped }),
                 // Refused in many ways: 403, 409 or 412 as in RFC 6578, 400
                 // and 500 by others. The whole list settles it.
                 Err(Error::Forbidden | Error::ChangedOnServer | Error::Status(_) | Error::BadAnswer(_)) => {}
@@ -222,18 +220,26 @@ impl Client {
             }
         }
         match self.report_changes(&url, "") {
-            Ok((items, _, token)) => Ok(Changes::Everything { items, token: Some(token) }),
-            Err(Error::Forbidden | Error::NotFound | Error::Status(_) | Error::BadAnswer(_)) => Ok(Changes::Everything { items: self.list(&url)?, token: None }),
+            Ok((items, _, token, skipped)) => Ok(Changes::Everything { items, token: Some(token), skipped }),
+            Err(Error::Forbidden | Error::NotFound | Error::Status(_) | Error::BadAnswer(_)) => {
+                let (items, skipped) = self.list(&url)?;
+                Ok(Changes::Everything { items, token: None, skipped })
+            }
             Err(e) => Err(e),
         }
     }
 
-    fn report_changes(&self, url: &Url, token: &str) -> Result<(Vec<Listed>, Vec<String>, String)> {
+    fn report_changes(&self, url: &Url, token: &str) -> Result<(Vec<Listed>, Vec<String>, String, usize)> {
         let mut token = token.to_owned();
         let mut changed: Vec<Listed> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
+        let mut skipped = 0;
+        let start = Instant::now();
         // A server may answer in parts. The last word on an item counts.
         for _ in 0..10_000 {
+            if start.elapsed() > self.options().request_timeout.saturating_mul(10) {
+                return Err(Error::TimedOut { host: address::host(url) });
+            }
             let body = format!("<d:sync-collection {NAMESPACES}><d:sync-token>{}</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>", escape(&token));
             let answer = self.ask("REPORT", url, 0, body)?;
             let root = multistatus(&answer)?;
@@ -244,7 +250,10 @@ impl Client {
                     more |= response.status == Some(507);
                     continue;
                 }
-                let name = name_in(url, &place).ok_or(Error::BadAnswer("an item outside its collection"))?;
+                let Some(name) = name_in(url, &place)? else {
+                    skipped += 1;
+                    continue;
+                };
                 if response.status == Some(404) {
                     removed.push(name);
                 } else {
@@ -256,7 +265,8 @@ impl Client {
             }
             let next = root.0.child_text(Ns::Dav, "sync-token").ok_or(Error::BadAnswer("no sync token"))?.to_owned();
             if !more {
-                return Ok(settle(changed, removed, next));
+                let (changed, removed) = settle(changed, removed);
+                return Ok((changed, removed, next, skipped));
             }
             if next == token {
                 return Err(Error::BadAnswer("a list without an end"));
@@ -267,19 +277,37 @@ impl Client {
     }
 
     /// The whole list, for servers without sync tokens.
-    fn list(&self, url: &Url) -> Result<Vec<Listed>> {
+    fn list(&self, url: &Url) -> Result<(Vec<Listed>, usize)> {
         let answer = self.propfind(url, 1, "<d:getetag/><d:resourcetype/>")?;
-        let mut items = Vec::new();
+        let (mut items, mut skipped) = (Vec::new(), 0);
         for response in multistatus(&answer)?.responses() {
+            // The server left some out: this list would make them look gone.
+            if response.status == Some(507) {
+                return Err(Error::TooLarge);
+            }
             let place = self.http.resolve(&answer.url, response.href)?;
             let inside = response.found(Ns::Dav, "resourcetype").is_some_and(|t| t.child(Ns::Dav, "collection").is_some());
             if inside || same_place(&place, url) {
                 continue;
             }
-            let name = name_in(url, &place).ok_or(Error::BadAnswer("an item outside its collection"))?;
-            items.push(Listed { name, etag: response.etag() });
+            match name_in(url, &place)? {
+                Some(name) => items.push(Listed { name, etag: response.etag() }),
+                None => skipped += 1,
+            }
         }
-        if items.len() > self.options().max_items { Err(Error::TooLarge) } else { Ok(items) }
+        if items.len() > self.options().max_items { Err(Error::TooLarge) } else { Ok((items, skipped)) }
+    }
+
+    /// Those of the named items that are on the server. Servers call items
+    /// removed that are not: Nextcloud does when one was removed and made
+    /// again under its name.
+    pub fn still_there(&self, collection: &Collection, names: &[String]) -> Result<Vec<Listed>> {
+        let url = self.address(collection)?;
+        let mut found = Vec::new();
+        for part in names.chunks(BATCH) {
+            self.read_part(collection.collection_type, &url, part, false, &mut |item| found.push(Listed { name: item.name, etag: item.etag }))?;
+        }
+        Ok(found)
     }
 
     /// Reads items. Those no longer on the server are left out.
@@ -287,23 +315,24 @@ impl Client {
         let url = self.address(collection)?;
         let mut items = Vec::with_capacity(names.len());
         for part in names.chunks(BATCH) {
-            self.read_part(collection.collection_type, &url, part, &mut items)?;
+            self.read_part(collection.collection_type, &url, part, true, &mut |item| items.push(item))?;
         }
         Ok(items)
     }
 
-    fn read_part(&self, collection_type: CollectionType, url: &Url, names: &[String], items: &mut Vec<Item>) -> Result<()> {
+    fn read_part(&self, collection_type: CollectionType, url: &Url, names: &[String], contents: bool, take: &mut dyn FnMut(Item)) -> Result<()> {
         let (report, data) = match collection_type {
             CollectionType::Calendar => ("c:calendar-multiget", "c:calendar-data"),
             CollectionType::AddressBook => ("a:addressbook-multiget", "a:address-data"),
         };
+        let data = if contents { format!("<{data}/>") } else { String::new() };
         let hrefs: String = names.iter().map(|n| format!("<d:href>{}</d:href>", escape(item(url, n).path()))).collect();
-        let body = format!("<{report} {NAMESPACES}><d:prop><d:getetag/><{data}/></d:prop>{hrefs}</{report}>");
+        let body = format!("<{report} {NAMESPACES}><d:prop><d:getetag/>{data}</d:prop>{hrefs}</{report}>");
         let answer = match self.ask("REPORT", url, 1, body) {
             Err(Error::TooLarge) if names.len() > 1 => {
                 let (a, b) = names.split_at(names.len() / 2);
-                self.read_part(collection_type, url, a, items)?;
-                return self.read_part(collection_type, url, b, items);
+                self.read_part(collection_type, url, a, contents, take)?;
+                return self.read_part(collection_type, url, b, contents, take);
             }
             other => other?,
         };
@@ -312,16 +341,20 @@ impl Client {
                 CollectionType::Calendar => response.found(Ns::CalDav, "calendar-data"),
                 CollectionType::AddressBook => response.found(Ns::CardDav, "address-data"),
             };
-            let Some(data) = data else { continue };
-            let place = self.http.resolve(&answer.url, response.href)?;
-            let name = name_in(url, &place).ok_or(Error::BadAnswer("an item outside its collection"))?;
-            if !names.contains(&name) {
-                continue;
-            }
-            if data.text.len() > self.options().max_item {
+            if response.status == Some(507) {
                 return Err(Error::TooLarge);
             }
-            items.push(Item { name, etag: response.etag(), data: crlf(&data.text) });
+            let found = if contents { data.is_some() } else { response.found(Ns::Dav, "getetag").is_some() };
+            if !found {
+                continue;
+            }
+            let place = self.http.resolve(&answer.url, response.href)?;
+            let Some(name) = name_in(url, &place)?.filter(|n| names.contains(n)) else { continue };
+            let text = data.map_or("", |d| d.text.as_str());
+            if text.len() > self.options().max_item {
+                return Err(Error::TooLarge);
+            }
+            take(Item { name, etag: response.etag(), data: crlf(text) });
         }
         Ok(())
     }
@@ -386,12 +419,12 @@ impl Client {
 /// Removes repeats: the last mention of an item is the true one. An item
 /// both changed and removed in different parts was looked at twice, so it is
 /// kept as changed; reading it then shows whether it is still there.
-fn settle(changed: Vec<Listed>, removed: Vec<String>, token: String) -> (Vec<Listed>, Vec<String>, String) {
+fn settle(changed: Vec<Listed>, removed: Vec<String>) -> (Vec<Listed>, Vec<String>) {
     let changed: std::collections::BTreeMap<String, Option<String>> = changed.into_iter().map(|l| (l.name, l.etag)).collect();
     let mut removed: Vec<String> = removed.into_iter().filter(|r| !changed.contains_key(r)).collect();
     removed.sort();
     removed.dedup();
-    (changed.into_iter().map(|(name, etag)| Listed { name, etag }).collect(), removed, token)
+    (changed.into_iter().map(|(name, etag)| Listed { name, etag }).collect(), removed)
 }
 
 struct Multistatus(Element);
@@ -477,7 +510,7 @@ mod tests {
     #[test]
     fn an_item_named_twice_counts_once() {
         let l = |n: &str, e: &str| Listed { name: n.into(), etag: Some(e.into()) };
-        let (changed, removed, _) = settle(vec![l("a", "1"), l("a", "2"), l("b", "1")], vec!["b".into(), "c".into(), "c".into()], String::new());
+        let (changed, removed) = settle(vec![l("a", "1"), l("a", "2"), l("b", "1")], vec!["b".into(), "c".into(), "c".into()]);
         assert_eq!(changed, [l("a", "2"), l("b", "1")]);
         assert_eq!(removed, ["c"]);
     }

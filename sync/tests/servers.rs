@@ -48,7 +48,7 @@ fn of(all: &[Collection], collection_type: CollectionType) -> Collection {
 
 fn everything(client: &Client, c: &Collection) -> (Vec<Listed>, String) {
     match client.changes(c, None).unwrap() {
-        Changes::Everything { items, token } => (items, token.expect("a sync token")),
+        Changes::Everything { items, token, .. } => (items, token.expect("a sync token")),
         other => panic!("{other:?}"),
     }
 }
@@ -56,7 +56,13 @@ fn everything(client: &Client, c: &Collection) -> (Vec<Listed>, String) {
 /// Changes since a token. Nextcloud also names the copies in its trash.
 fn since(client: &Client, c: &Collection, token: &str) -> (Vec<Listed>, Vec<String>, String) {
     match client.changes(c, Some(token)).unwrap() {
-        Changes::Since { changed, removed, token } => (changed, removed.into_iter().filter(|r| !r.contains("-deleted.")).collect(), token),
+        Changes::Since { mut changed, mut removed, token, .. } => {
+            removed.retain(|r| !r.contains("-deleted."));
+            let alive = client.still_there(c, &removed).unwrap();
+            removed.retain(|r| !alive.iter().any(|a| a.name == *r));
+            changed.extend(alive);
+            (changed, removed, token)
+        }
         other => panic!("{other:?}"),
     }
 }

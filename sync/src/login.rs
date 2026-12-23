@@ -66,7 +66,11 @@ impl BrowserSignIn {
         check(answer.status)?;
         let json = json(&answer)?;
         let text = |name: &str| json[name].as_str().filter(|t| !t.is_empty()).ok_or(Error::BadAnswer("an incomplete sign-in"));
-        let address = self.http.resolve(&answer.url, text("server")?)?;
+        // This answer comes only once, so it must not be lost over the name
+        // the server has for itself: some are set up with an old one. The
+        // address the sign-in went through works.
+        let named = json["server"].as_str().and_then(|s| self.http.resolve(&answer.url, s).ok());
+        let address = named.unwrap_or_else(|| self.http.home().clone());
         Ok(Some(SignedIn { address: address.into(), user: text("loginName")?.to_owned(), app_password: Secret::new(text("appPassword")?) }))
     }
 }

@@ -27,9 +27,11 @@ pub(crate) fn typed(text: &str, plain_http_here: bool) -> Result<Url> {
     encrypted(&url, plain_http_here)?;
     url.set_query(None);
     url.set_fragment(None);
-    // The address bar of Nextcloud's calendar: /index.php/apps/calendar/…
+    // The address bar of Nextcloud's calendar: /index.php/apps/calendar/…,
+    // or without index.php. Other folders may be called "apps" as well.
     let mut path = url.path().to_owned();
-    for page in ["/index.php", "/apps/"] {
+    let pages = ["calendar", "contacts", "dashboard", "files", "mail", "notes", "photos", "tasks"].map(|app| format!("/apps/{app}"));
+    for page in std::iter::once("/index.php").chain(pages.iter().map(String::as_str)) {
         if let Some(at) = path.find(page) {
             path.truncate(at);
         }
@@ -97,12 +99,18 @@ pub(crate) fn same_place(a: &Url, b: &Url) -> bool {
     a.origin() == b.origin() && segments(a).is_some() && segments(a) == segments(b)
 }
 
-/// The name of an item directly inside a collection, decoded; nothing when
-/// the address is anywhere else.
-pub(crate) fn name_in(collection: &Url, item: &Url) -> Option<String> {
-    let (outer, mut inner) = (segments(collection)?, segments(item)?);
-    let name = inner.pop()?;
-    (collection.origin() == item.origin() && outer == inner && usable_name(&name)).then_some(name)
+/// The name of an item directly inside a collection, decoded. `None`: it is
+/// there, but its name cannot be used. An address anywhere else is an error.
+pub(crate) fn name_in(collection: &Url, item: &Url) -> Result<Option<String>> {
+    const ELSEWHERE: Error = Error::BadAnswer("an item outside its collection");
+    let name = item.path_segments().and_then(|mut s| s.rfind(|s| !s.is_empty())).ok_or(ELSEWHERE)?;
+    let outer = item.path().trim_end_matches('/');
+    let mut around = item.clone();
+    around.set_path(&outer[..outer.len() - name.len()]);
+    if !same_place(collection, &around) {
+        return Err(ELSEWHERE);
+    }
+    Ok(percent_decode_str(name).decode_utf8().ok().map(|n| n.into_owned()).filter(|n| usable_name(n)))
 }
 
 pub(crate) fn usable_name(name: &str) -> bool {
@@ -132,6 +140,7 @@ mod tests {
             ("cloud.example.com:8443", "https://cloud.example.com:8443/"),
             ("https://cloud.example.com/index.php/apps/calendar/dayGridMonth/now?x=1#y", "https://cloud.example.com/"),
             ("https://example.com/nc/apps/files/", "https://example.com/nc/"),
+            ("example.com/apps/nextcloud", "https://example.com/apps/nextcloud/"),
             ("https://cloud.example.com/remote.php/dav", "https://cloud.example.com/remote.php/dav/"),
         ] {
             assert_eq!(typed(typed_as, false).unwrap().as_str(), means);
@@ -164,11 +173,14 @@ mod tests {
     #[test]
     fn names_of_items() {
         let c = url("https://example.com/dav/anna%40example.com/personal/");
-        assert_eq!(name_in(&c, &url("https://example.com/dav/anna@example.com/personal/a%20b.ics")).as_deref(), Some("a b.ics"));
+        assert_eq!(name_in(&c, &url("https://example.com/dav/anna@example.com/personal/a%20b.ics")).unwrap().as_deref(), Some("a b.ics"));
         // An escaped slash or dots stay one odd name, never a path.
-        assert_eq!(name_in(&c, &url("https://example.com/dav/anna@example.com/personal/..%2F..%2Fx")).as_deref(), Some("../../x"));
-        for elsewhere in ["https://example.com/dav/other/x.ics", "https://evil.example/dav/anna@example.com/personal/x.ics", "https://example.com/dav/anna@example.com/personal/deep/x.ics", "https://example.com/dav/anna@example.com/personal/%00"] {
-            assert_eq!(name_in(&c, &url(elsewhere)), None, "{elsewhere}");
+        assert_eq!(name_in(&c, &url("https://example.com/dav/anna@example.com/personal/..%2F..%2Fx")).unwrap().as_deref(), Some("../../x"));
+        for elsewhere in ["https://example.com/dav/other/x.ics", "https://evil.example/dav/anna@example.com/personal/x.ics", "https://example.com/dav/anna@example.com/personal/deep/x.ics"] {
+            assert!(name_in(&c, &url(elsewhere)).is_err(), "{elsewhere}");
+        }
+        for unusable in ["%00", "a%01b.ics", "%FF.ics"] {
+            assert_eq!(name_in(&c, &url(&format!("{c}{unusable}"))), Ok(None), "{unusable}");
         }
         assert_eq!(item(&c, "../a b/ü.ics").as_str(), "https://example.com/dav/anna%40example.com/personal/..%2Fa%20b%2F%C3%BC.ics");
         assert!(same_place(&c, &url("https://example.com/dav/anna@example.com/personal")));

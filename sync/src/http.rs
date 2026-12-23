@@ -13,7 +13,7 @@ use ureq::unversioned::transport::{Connector, TcpConnector};
 use url::Url;
 
 use crate::address::{encrypted, host, keep_encrypted};
-use crate::error::{Error, Fingerprint, Result};
+use crate::error::{Error, Result, TrustedCertificate};
 use crate::tls;
 
 /// A password or token. It is not shown in debug output and is overwritten
@@ -72,7 +72,7 @@ pub struct Options {
     pub also_allowed: Vec<String>,
     /// Single certificates the person agreed to, after
     /// [`Error::Certificate`].
-    pub trusted_certificates: Vec<Fingerprint>,
+    pub trusted_certificates: Vec<TrustedCertificate>,
     /// For tests: plain http to this computer itself (127.0.0.1, ::1,
     /// localhost), never to another.
     pub allow_plain_http_to_this_computer: bool,
@@ -105,6 +105,10 @@ impl Default for Options {
         }
     }
 }
+
+/// A week: a server may not ask for more, nor for numbers that break a
+/// caller's clock.
+const MAX_WAIT: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Default)]
 pub(crate) struct Call<'a> {
@@ -205,7 +209,7 @@ impl Http {
                     return Err(if basic { Error::SignInRefused } else { Error::SignInMethod });
                 }
                 429 | 503 => {
-                    let retry_after = text(header::RETRY_AFTER).and_then(|t| t.trim().parse().ok()).map(Duration::from_secs);
+                    let retry_after = text(header::RETRY_AFTER).and_then(|t| t.trim().parse::<u64>().ok()).map(|s| Duration::from_secs(s.min(MAX_WAIT)));
                     return Err(Error::Busy { retry_after });
                 }
                 _ => {}

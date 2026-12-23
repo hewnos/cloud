@@ -16,9 +16,9 @@ use rustls::{CertificateError, ClientConfig, ClientConnection, DigitallySignedSt
 use sha2::{Digest, Sha256};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport, TransportAdapter};
 
-use crate::error::{CertificateProblem, CertificateReason, Error, Fingerprint};
+use crate::error::{CertificateProblem, CertificateReason, Error, Fingerprint, TrustedCertificate};
 
-pub(crate) fn config(trusted: &[Fingerprint]) -> Arc<ClientConfig> {
+pub(crate) fn config(trusted: &[TrustedCertificate]) -> Arc<ClientConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
     // Certificates that cannot be read are left out, as other programs do.
@@ -40,7 +40,7 @@ pub(crate) fn config(trusted: &[Fingerprint]) -> Arc<ClientConfig> {
 struct Verifier {
     usual: Option<Arc<WebPkiServerVerifier>>,
     provider: Arc<CryptoProvider>,
-    trusted: Vec<Fingerprint>,
+    trusted: Vec<TrustedCertificate>,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -53,9 +53,10 @@ impl ServerCertVerifier for Verifier {
             None => CertificateError::UnknownIssuer.into(),
         };
         let fingerprint = Fingerprint(Sha256::digest(cert).into());
-        // The person said yes to exactly this certificate. The handshake
+        let host = name.to_str();
+        // The person said yes to exactly this certificate here. The handshake
         // still has to prove that the server holds its key.
-        if self.trusted.contains(&fingerprint) {
+        if self.trusted.iter().any(|t| t.fingerprint == fingerprint && t.host.eq_ignore_ascii_case(&host)) {
             return Ok(ServerCertVerified::assertion());
         }
         let reason = match &refused {
@@ -65,7 +66,7 @@ impl ServerCertVerifier for Verifier {
         let names = webpki::EndEntityCert::try_from(cert)
             .map(|c| c.valid_dns_names().take(20).map(|n| n.chars().take(253).collect()).collect())
             .unwrap_or_default();
-        let problem = CertificateProblem { host: name.to_str().into_owned(), fingerprint, names, reason };
+        let problem = CertificateProblem { host: host.into_owned(), fingerprint, names, reason };
         Err(rustls::Error::Other(OtherError(Arc::new(Refused(problem)))))
     }
 
@@ -85,8 +86,9 @@ impl ServerCertVerifier for Verifier {
 fn reason(e: &CertificateError) -> CertificateReason {
     use CertificateError as C;
     match e {
-        // A self-made certificate that is its own authority ends up here too.
         C::UnknownIssuer => CertificateReason::UnknownIssuer,
+        // As `openssl req -x509` makes them: its own authority.
+        C::Other(OtherError(e)) if matches!(e.downcast_ref(), Some(webpki::Error::CaUsedAsEndEntity)) => CertificateReason::UnknownIssuer,
         C::NotValidForName | C::NotValidForNameContext { .. } => CertificateReason::WrongName,
         C::Expired | C::ExpiredContext { .. } => CertificateReason::Expired,
         C::NotValidYet | C::NotValidYetContext { .. } => CertificateReason::NotYetValid,
