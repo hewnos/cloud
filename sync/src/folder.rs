@@ -301,6 +301,9 @@ struct State {
     /// Items with a change here that the server cannot give out, and since
     /// when. The others are asked for first.
     unread: BTreeMap<String, u64>,
+    /// Items whose edits wait because the server may have them under another
+    /// name, and since when.
+    waits: BTreeMap<String, u64>,
 }
 
 /// Syncs `folder` with `collection` once. The state goes to `state`, a file
@@ -318,7 +321,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), waited: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -777,6 +780,8 @@ struct Run<'a> {
     unread: bool,
     /// Items this run gave up on before it knew which they are.
     not_asked: HashSet<String>,
+    /// Items whose edits wait in this run.
+    waited: HashSet<String>,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
     /// The server failed over many items in a row: the rest was left.
@@ -917,6 +922,7 @@ impl Run<'_> {
                 self.problem(file, ProblemReason::ChangedMeanwhile, Some(name));
             }
         }
+        self.state.waits.retain(|name, _| self.waited.contains(name));
         self.state.token = listing.token;
         self.state.left = std::mem::take(&mut self.left);
         if listing.whole && self.state.last_whole_list != LIST_WANTED {
@@ -1280,6 +1286,10 @@ impl Run<'_> {
     fn peek_all(&mut self, mut names: Vec<String>) -> Result<Vec<Peek>> {
         names.sort_by_cached_key(|name| turn(self.state.left.contains(name), name));
         let (found, unread) = self.peek(&names)?;
+        // An earlier look in this run may have given up before them.
+        for item in &found {
+            self.not_asked.remove(&item.name);
+        }
         if unread.gave_up.is_some() {
             self.trouble = unread.gave_up;
             self.not_asked.extend(unread.not_asked);
@@ -1387,20 +1397,21 @@ impl Run<'_> {
         // copies in its trash. But when something is missing they may be its
         // new names.
         let strange: Vec<String> = named.iter().filter(|name| !known.contains_key(name) && !listed.contains_key(*name)).cloned().collect();
-        let Alive { found: mut alive, mut unsure, mut gave_up } = self.alive(look.iter().cloned().collect())?;
+        let Alive { found: mut alive, mut unsure, mut not_asked, mut gave_up } = self.alive(look.iter().cloned().collect())?;
         if alive.len() + unsure.len() < look.len() && !strange.is_empty() {
             let more = self.alive(strange)?;
             alive.extend(more.found);
             unsure.extend(more.unsure);
+            not_asked.extend(more.not_asked);
             gave_up = gave_up.or(more.gave_up);
         }
         for (name, etag) in alive {
             look.remove(&name);
             listed.insert(name, etag);
         }
-        // It waits from an earlier run, and now the server says nothing about
-        // it. Gone, or only left out of the answer? The whole list tells.
-        let silent: Vec<String> = look.iter().filter(|name| !whole && self.state.left.contains(*name) && !named.contains(*name) && !unsure.contains(name)).cloned().collect();
+        // It waits from an earlier run, and now the server does not have it or
+        // says nothing about it. The whole list tells which.
+        let silent: Vec<String> = look.iter().filter(|name| !whole && self.state.left.contains(*name) && !unsure.contains(name)).cloned().collect();
         if !silent.is_empty() {
             let (Changes::Since { changed: all, .. } | Changes::Everything { items: all, .. }) = self.client.changes(self.collection, None)?;
             for item in all.into_iter().filter(|item| silent.contains(&item.name)) {
@@ -1411,6 +1422,8 @@ impl Run<'_> {
         for name in &unsure {
             look.remove(name);
         }
+        // Names nobody here knows may be new ones of known items.
+        self.not_asked.extend(not_asked.into_iter().filter(|name| !self.state.items.contains_key(name)));
         let known = &mut self.state.items;
         look.retain(|name| known.contains_key(name));
         let doubted = look.iter().filter(|g| could_name && !named.contains(*g) && !self.state.left.contains(*g)).cloned().collect();
@@ -1433,28 +1446,26 @@ impl Run<'_> {
     fn alive(&self, mut names: Vec<String>) -> Result<Alive> {
         names.sort_by_cached_key(|name| turn(self.state.left.contains(name), name));
         let mut result = Alive::default();
-        let Alive { found: alive, unsure, gave_up } = &mut result;
-        let (mut failures, mut last, mut asked) = (0, None, 0);
+        let Alive { found: alive, unsure, not_asked, gave_up } = &mut result;
+        let (mut failures, mut last) = (0, None);
         for part in names.chunks(SAVE_EVERY) {
             if failures >= FAILURES {
-                unsure.extend(part.iter().cloned());
+                not_asked.extend(part.iter().cloned());
                 continue;
             }
             match self.client.still_there(self.collection, part) {
                 Ok(found) => {
                     alive.extend(found.into_iter().map(|l| (l.name, l.etag)));
                     failures = 0;
-                    asked += part.len();
                 }
                 Err(e) if !about_one_item(&e) => return Err(e),
                 Err(_) => {
                     for name in part {
                         // Not about the items any more.
                         if failures >= FAILURES {
-                            unsure.push(name.clone());
+                            not_asked.push(name.clone());
                             continue;
                         }
-                        asked += 1;
                         match self.client.still_there(self.collection, std::slice::from_ref(name)) {
                             Ok(found) => {
                                 alive.extend(found.into_iter().map(|l| (l.name, l.etag)));
@@ -1471,7 +1482,8 @@ impl Run<'_> {
                 }
             }
         }
-        *gave_up = last.filter(|_| asked < names.len());
+        unsure.extend(not_asked.iter().cloned());
+        *gave_up = last.filter(|_| !not_asked.is_empty());
         Ok(result)
     }
 
@@ -1690,10 +1702,30 @@ impl Run<'_> {
         Ok(self.place.keep_version(&known.file, &data)?)
     }
 
+    /// Whether an edit can wait until it is clear what the server has. Not
+    /// for ever: after a week two copies are better than one on one disk.
+    fn may_wait(&mut self, name: &str) -> bool {
+        let now = seconds();
+        let since = self.state.waits.entry(name.to_owned()).or_insert(now);
+        // A time still to come is from a clock that was wrong.
+        *since = (*since).min(now);
+        self.waited.insert(name.to_owned());
+        now - *since <= WEEK
+    }
+
     /// Sends a known file. `anew`: the item is no longer on the server.
     fn send(&mut self, name: &str, anew: bool, again: &mut Vec<String>) -> Result<()> {
         let known = self.state.items[name].clone();
-        if is_lost(name) {
+        // It may be among those the server has and does not give out now,
+        // under a name of the server's own, or among those this run did not
+        // get to. Another copy helps nobody.
+        let lost = is_lost(name);
+        let perhaps_there = !self.not_asked.is_empty() || !lost && !known.seen && self.unread;
+        if (anew || lost) && perhaps_there && self.may_wait(name) {
+            self.problem(known.file, ProblemReason::NotDelivered, (!lost).then_some(name));
+            return Ok(());
+        }
+        if lost {
             // It needs another name there, like a new one.
             self.forget(name)?;
             return self.send_new(&known.file, again);
@@ -1707,18 +1739,17 @@ impl Run<'_> {
             self.problem(known.file, ProblemReason::NotDelivered, None);
             return Ok(());
         }
-        // It may be among those the server has and does not give out now,
-        // under a name of the server's own. Another copy helps nobody.
-        if anew && (!known.seen && self.unread || !self.not_asked.is_empty()) {
-            self.problem(known.file, ProblemReason::NotDelivered, Some(name));
-            return Ok(());
-        }
         let Some((data, hash)) = self.sendable(&known.file)? else {
             if anew {
                 self.left.insert(name.to_owned());
             }
             return Ok(());
         };
+        // The file may be another item's that was not asked for: `give_back`.
+        if !anew && known.uid.is_none() && !self.not_asked.is_empty() && Shape::of(&data, self.block()).uid().is_some() && self.may_wait(name) {
+            self.problem(known.file, ProblemReason::NotDelivered, None);
+            return Ok(());
+        }
         // Without a UID nothing tells whether each try made one more item
         // there, so there is an end to it.
         if anew && !known.seen && known.hash == hash && known.tries >= TRIES && (known.uid.is_none() || within(known.tried, MONTH)) {
@@ -2044,6 +2075,8 @@ struct Alive {
     found: Vec<(String, Option<String>)>,
     /// It cannot say.
     unsure: Vec<String>,
+    /// Those of them it was not even asked for.
+    not_asked: Vec<String>,
     /// Why not all were asked for.
     gave_up: Option<Error>,
 }
@@ -2170,6 +2203,7 @@ impl State {
             clock: (0, 0),
             copies_dropped: None,
             unread: BTreeMap::new(),
+            waits: BTreeMap::new(),
         }
     }
 
@@ -2200,7 +2234,8 @@ impl State {
         state.names_removals = json["names_removals"] == true;
         state.last_success = json["last_success"].as_u64();
         state.copies_dropped = json["copies_dropped"].as_u64();
-        state.unread = json["unread"].as_object().into_iter().flatten().filter_map(|(name, since)| Some((name.clone(), since.as_u64()?))).collect();
+        let times = |what: &str| json[what].as_object().into_iter().flatten().filter_map(|(name, since)| Some((name.clone(), since.as_u64()?))).collect();
+        (state.unread, state.waits) = (times("unread"), times("waits"));
         state.clock = (json["clock"]["since"].as_u64().unwrap_or(0), json["clock"]["last"].as_u64().unwrap_or(0));
         state.last_error = text(&json["last_error"]["code"]).zip(json["last_error"]["at"].as_u64());
         let asked = &json["question"];
@@ -2286,6 +2321,7 @@ impl State {
             "clock": { "since": self.clock.0, "last": self.clock.1 },
             "copies_dropped": self.copies_dropped,
             "unread": self.unread,
+            "waits": self.waits,
             "last_error": error,
             "question": question,
             "problems": problems,
