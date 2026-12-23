@@ -4223,3 +4223,44 @@ fn r7_two_items_in_one_on_the_server() {
     let report = a.sync();
     assert_eq!((report.removed_here.len(), a.files().len()), (0, 5));
 }
+
+/// After ten failures the rest is not asked for: so nobody knows what the
+/// server has there, and it is left alone.
+#[test]
+fn r7_what_was_not_asked_for_is_not_replaced() {
+    let (data, a, _) = start(20);
+    a.sync();
+    a.sync();
+    let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    data.lock().unwrap().poisons = names[..10].to_vec();
+    // The tag is the known one, the contents are not.
+    let tag = data.lock().unwrap().items[&names[10]].0;
+    data.lock().unwrap().items.insert(names[10].clone(), (tag, event("theirs", "somebody else's")));
+    names[..11].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mine")));
+    assert!(a.sync_with(Answer::None).is_err());
+    assert!(everywhere(&a, &data).contains(&event("theirs", "somebody else's")));
+    let _ = a.sync_with(Answer::None);
+    assert!(everywhere(&a, &data).contains(&event("theirs", "somebody else's")) && data.lock().unwrap().items[&names[10]].1.contains("mine"));
+}
+
+/// More broken items than are asked for in one run: the week goes on for
+/// those that did not have their turn.
+#[test]
+fn r7_many_broken_items_go_after_a_week() {
+    let (data, a, _) = start(20);
+    a.sync();
+    a.sync();
+    let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    data.lock().unwrap().poisons = names[..14].to_vec();
+    names[..14].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mended")));
+    for _ in 0..9 {
+        let _ = a.sync_with(Answer::None);
+        a.change_state(|state| {
+            for since in state["unread"].as_object_mut().unwrap().values_mut() {
+                *since = (since.as_u64().unwrap() - 86_400).into();
+            }
+        });
+    }
+    let mended = data.lock().unwrap().items.values().filter(|i| i.1.contains("mended")).count();
+    assert_eq!(mended, 14);
+}
