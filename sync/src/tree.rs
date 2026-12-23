@@ -29,9 +29,10 @@ use crate::http::Cancel;
 /// The folder that is synced. Every other number is larger.
 pub(crate) const ROOT: u64 = 0;
 /// Folders inside folders.
-const MAX_DEPTH: usize = 100;
-/// Times on a disk can be as coarse as this. A file changed again so soon
-/// after it was read may look the same.
+pub(crate) const MAX_DEPTH: usize = 100;
+/// A file changed again so soon after it was read may look the same, since
+/// clocks move in steps. On some disks they are as coarse as two seconds.
+const FINE: i128 = 50_000_000;
 const COARSE: i128 = 2_000_000_000;
 
 /// What a file looks like without reading it. Every change of the contents
@@ -49,6 +50,17 @@ impl Stamp {
     pub fn of(m: &Metadata) -> Self {
         let time = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
         Self { size: m.len(), modified: time(m.mtime(), m.mtime_nsec()), changed: time(m.ctime(), m.ctime_nsec()), inode: m.ino() }
+    }
+
+    /// From a disk that knows whole seconds only, most likely.
+    pub fn is_coarse(&self) -> bool {
+        self.changed % 1_000_000_000 == 0
+    }
+
+    /// The stamp of a file that is as it was at `before`, if it is worth
+    /// keeping.
+    pub fn if_settled(before: &Metadata, file: &File) -> io::Result<Option<Self>> {
+        Ok(settled(before, file)?.flatten())
     }
 }
 
@@ -211,6 +223,14 @@ impl Tree {
         }
         names.reverse();
         Some(names)
+    }
+
+    /// Forgets everything but the notes.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.inside.clear();
+        // Written anew at the next `save`.
+        self.lines = 0;
     }
 
     pub fn note(&self, name: &str) -> &Value {
@@ -481,7 +501,7 @@ fn settled(before: &Metadata, file: &File) -> io::Result<Option<Option<Stamp>>> 
         return Ok(None);
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
-    Ok(Some(Some(stamp).filter(|s| now - s.changed > COARSE)))
+    Ok(Some(Some(stamp).filter(|s| now - s.changed > if s.is_coarse() { COARSE } else { FINE })))
 }
 
 #[cfg(test)]
@@ -718,7 +738,7 @@ mod tests {
         let first = room.look(&tree);
         // So soon after it was written the stamp is not good enough.
         assert!(matches!(first["a.txt"], Found::File { stamp: None, .. }));
-        std::thread::sleep(std::time::Duration::from_millis(2100));
+        std::thread::sleep(std::time::Duration::from_millis(100));
         let second = room.look(&tree);
         assert!(matches!(second["a.txt"], Found::File { stamp: Some(_), .. }));
         learn(&mut tree, &second);

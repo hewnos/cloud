@@ -2,6 +2,7 @@
 //! One place for every request: who may be asked, how long it may take and
 //! how much may come back.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use ureq::{AsSendBody, SendBody};
 use ureq::http::{Request, Response, header};
+use sha2::{Digest, Sha256};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector, TcpConnector};
 use url::Url;
@@ -138,8 +140,8 @@ pub(crate) struct Answer {
 #[derive(Clone, Copy)]
 enum Out<'a> {
     Bytes(&'a [u8]),
-    /// So many bytes from its start.
-    File(&'a File, u64),
+    /// So many bytes from its start, and where to add them up.
+    File(&'a File, u64, &'a RefCell<Sha256>),
     /// Nothing, but the answer may be long.
     NothingLong,
 }
@@ -205,9 +207,13 @@ impl Http {
     /// The same with a file as the body, which is read as it is sent. A
     /// transfer may take as long as it needs, but not stand still for longer
     /// than `request_timeout`.
-    pub fn send_file(&self, url: &Url, call: &Call<'_>, file: &File, size: u64) -> Result<Answer> {
-        let (response, url) = self.open(url, call, Out::File(file, size))?;
-        self.answer(response, url)
+    ///
+    /// With the answer comes the SHA-256 of what was sent: the file may have
+    /// changed since it was looked at.
+    pub fn send_file(&self, url: &Url, call: &Call<'_>, file: &File, size: u64) -> Result<(Answer, [u8; 32])> {
+        let sha = RefCell::default();
+        let (response, url) = self.open(url, call, Out::File(file, size, &sha))?;
+        Ok((self.answer(response, url)?, sha.into_inner().finalize().into()))
     }
 
     /// Asks for a file and writes it to `to` as it arrives: `size` bytes if
@@ -263,8 +269,10 @@ impl Http {
             const UNSENDABLE: Error = Error::Address("it cannot be sent");
             let response = match out {
                 Out::Bytes(bytes) => self.agent.run(request.body(bytes).map_err(|_| UNSENDABLE)?).map_err(|e| failed(e, &url))?,
-                Out::File(file, size) => {
-                    let mut body = Outgoing { file, left: size, cancel: &self.options.cancel, trouble: None };
+                Out::File(file, size, sha) => {
+                    // Sent again after a redirect.
+                    sha.take();
+                    let mut body = Outgoing { file, sha, left: size, cancel: &self.options.cancel, trouble: None };
                     body.file.rewind()?;
                     request = request.header(header::CONTENT_LENGTH, size);
                     if size > WAIT_FROM {
@@ -335,6 +343,7 @@ impl Http {
 /// goes wrong with the connection.
 struct Outgoing<'a> {
     file: &'a File,
+    sha: &'a RefCell<Sha256>,
     left: u64,
     cancel: &'a Cancel,
     trouble: Option<Error>,
@@ -350,6 +359,7 @@ impl Read for Outgoing<'_> {
                 // Somebody made it shorter meanwhile.
                 Ok(0) => Err(Error::Disk(ErrorKind::UnexpectedEof)),
                 Ok(n) => {
+                    self.sha.borrow_mut().update(&piece[..n]);
                     self.left -= n as u64;
                     return Ok(n);
                 }

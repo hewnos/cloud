@@ -43,6 +43,10 @@ Tried with Nextcloud 34:
 - [x] 3. The state for a tree of folders, and the looking for changes on this computer. (`tree.rs`: a journal with a hash for each line, so a large tree is not written anew each time.)
 - [x] 4. Deciding: one function without disk or network from (known, here, there) to what is to be done, tested with every combination. (`plan.rs`: 6,750 combinations and random trees.)
 - [ ] 5. Doing it, with every stop and every disk fault tested, as for calendars.
+  - [x] The engine (`filesync.rs`), with tests at random for two computers.
+  - [ ] Every stop and every disk fault (tests written; run them, then tick).
+  - [ ] What programs call: conflicts, settling, putting back, stopping, for files in folders.
+  - [ ] Against real Nextcloud.
 - [ ] 6. Renames and moves on both sides.
 - [ ] 7. Room: the limit for kept versions, a full disk, a full server.
 - [ ] 8. Large files in pieces, which go on where they stopped.

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hewn_sync::*;
+use sha2::Digest;
 
 /// Hands each connection over with its head, the body still unread.
 fn server(answer: impl Fn(&str, &mut BufReader<TcpStream>) + Send + 'static) -> String {
@@ -168,7 +169,7 @@ fn files_of_any_size_are_sent() {
         // It is sent from its start, wherever it was read to before.
         (&file).read_to_end(&mut Vec::new()).unwrap();
         let sent = client(&address, Options::default()).send_file(&address, "ü b.txt", Only::New, &file, size as u64, Some(modified));
-        assert_eq!((sent, count.load(Ordering::Relaxed)), (Ok(Some("\"new\"".into())), size as u64));
+        assert_eq!((sent, count.load(Ordering::Relaxed)), (Ok((Some("\"new\"".into()), sha2::Sha256::digest(vec![b'x'; size]).into())), size as u64));
         let head = heads.lock().unwrap().clone();
         assert!(head.starts_with("put /files/%c3%bc%20b.txt ") && head.contains("if-none-match: *") && head.contains("x-oc-mtime: 1700000000"), "{head}");
         assert_eq!(length(&head), size as u64);

@@ -163,10 +163,10 @@ impl Client {
     }
 
     /// Sends the first `size` bytes of `file` and returns the new version's
-    /// tag, if the server gives one; if not, list the folder. A file that is
-    /// written while it is sent arrives as a mixture: look afterward whether
-    /// it is still the same.
-    pub fn send_file(&self, folder: &str, name: &str, only: Only<'_>, file: &File, size: u64, modified: Option<SystemTime>) -> Result<Option<String>> {
+    /// tag, if the server gives one; if not, list the folder. With it comes
+    /// the SHA-256 of what was sent. A file that is written while it is sent
+    /// arrives as a mixture: compare afterward.
+    pub fn send_file(&self, folder: &str, name: &str, only: Only<'_>, file: &File, size: u64, modified: Option<SystemTime>) -> Result<(Option<String>, [u8; 32])> {
         let mut headers = vec![("Content-Type", "application/octet-stream".to_owned())];
         headers.push(match only {
             Only::New => ("If-None-Match", "*".to_owned()),
@@ -175,9 +175,9 @@ impl Client {
         if let Some(time) = modified.and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
             headers.push(("X-OC-MTime", time.as_secs().to_string()));
         }
-        let answer = self.http.send_file(&self.inside(folder, name)?, &Call { method: "PUT", headers, body: Vec::new() }, file, size)?;
+        let (answer, sent) = self.http.send_file(&self.inside(folder, name)?, &Call { method: "PUT", headers, body: Vec::new() }, file, size)?;
         no_folder(answer.status)?;
-        Ok(answer.etag)
+        Ok((answer.etag, sent))
     }
 
     /// `ChangedOnServer` when something has this name already.
@@ -226,6 +226,15 @@ impl Client {
             207 => Err(Error::Forbidden),
             status => check(status),
         }
+    }
+
+    /// The address of what is at `path`, names parted by `/`, below a folder.
+    pub(crate) fn below(&self, folder: &str, path: &str) -> Result<String> {
+        let mut url = self.place(folder)?;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            url = self::folder(self.inside(url.as_str(), name)?);
+        }
+        Ok(url.into())
     }
 
     fn place(&self, address: &str) -> Result<Url> {

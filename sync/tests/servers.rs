@@ -231,7 +231,7 @@ fn files_on_nextcloud() {
     let size = big.len() as u64;
     let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let name = "Urlaub & Träume #1 100%.jpg";
-    let etag = client.send_file(&folder, name, Only::New, &file, size, Some(modified)).unwrap().expect("a tag");
+    let etag = client.send_file(&folder, name, Only::New, &file, size, Some(modified)).unwrap().0.expect("a tag");
     let entry = find(&folder, name).unwrap();
     assert_eq!((entry.etag.as_ref(), entry.entry_type, entry.modified), (Some(&etag), EntryType::File { size: Some(size) }, Some(modified)));
     assert!(entry.can_write && entry.can_remove && entry.can_move && entry.id.is_some());
@@ -243,7 +243,7 @@ fn files_on_nextcloud() {
     assert_eq!(client.send_file(&folder, name, Only::New, &file, size, None), Err(Error::ChangedOnServer));
     assert_eq!(client.send_file(&folder, name, Only::Version("\"x\""), &file, 5, None), Err(Error::ChangedOnServer));
     assert_eq!(client.send_file(&format!("{folder}missing/"), name, Only::New, &file, 5, None), Err(Error::NotFound));
-    let newer = client.send_file(&folder, name, Only::Version(&etag), &file, 5, None).unwrap().expect("a tag");
+    let newer = client.send_file(&folder, name, Only::Version(&etag), &file, 5, None).unwrap().0.expect("a tag");
     assert_ne!(newer, etag);
     assert_eq!(client.get_file(&folder, &entry, &mut Vec::new()), Err(Error::ChangedOnServer));
 

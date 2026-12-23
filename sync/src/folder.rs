@@ -51,7 +51,7 @@ const MANY: usize = 50;
 const MAX_PROBLEMS: usize = 100;
 
 /// Files removed or replaced here stay beside the state for this long.
-const KEEP_REMOVED: u64 = 30 * 24 * 60 * 60;
+pub(crate) const KEEP_REMOVED: u64 = 30 * 24 * 60 * 60;
 /// An item the server says it takes and never has is sent this often, then
 /// once a month: a server that gives items names and UIDs of its own would
 /// get one more each time.
@@ -202,6 +202,16 @@ pub enum ProblemReason {
     /// The server has the item in its list but does not give it out, or said
     /// that it took it and did not keep it.
     NotDelivered,
+    /// Another drive is there; it is not synced.
+    OtherDrive,
+    /// More folders inside each other than this library follows.
+    TooDeep,
+    /// Encrypted on the person's devices by another program. Only that one
+    /// can read it.
+    Encrypted,
+    /// The folder is gone on the server, but something that is not synced
+    /// is still in it here.
+    NotEmpty,
     /// The file could not be read or written.
     Disk(ErrorKind),
     /// The server did not take or give the item.
@@ -222,6 +232,10 @@ impl ProblemReason {
             Self::UnusableName => "unusable-name",
             Self::ChangedMeanwhile => "changed-meanwhile",
             Self::NotDelivered => "not-delivered",
+            Self::OtherDrive => "other-drive",
+            Self::TooDeep => "too-deep",
+            Self::Encrypted => "encrypted",
+            Self::NotEmpty => "not-empty",
             Self::Disk(_) => "disk",
             Self::Server(e) => e.code(),
         }
@@ -306,7 +320,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     remove_own(&beside(state, "stopping"))?;
     let place = Place::new(folder, state, client.options().max_item);
     let mut state = State::load(state, Some(&collection.url))?;
-    state.look_at_clock(seconds());
+    state.clock = clock_after(state.clock, seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
     let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), received: 0, counted: false, unread: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
@@ -598,7 +612,7 @@ fn remove_own(path: &Path) -> Result<()> {
 
 /// One sync, or one change to the state, at a time. The empty lock file
 /// stays: removing it would let two programs hold "the" lock.
-fn lock(state: &Path) -> Result<Held> {
+pub(crate) fn lock(state: &Path) -> Result<Held> {
     private_folder(parent(state))?;
     let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(beside(state, "lock"))?;
     match lock.try_lock() {
@@ -1362,8 +1376,7 @@ impl Run<'_> {
             // been restored from a backup.
             let doubtful = side == Side::ThisComputer && going.iter().any(|n| listing.doubted.contains(n));
             let together = past.count + open;
-            let share = together >= 5 && together * 4 > past.of || together >= 3 && together * 2 > past.of;
-            if doubtful || all_missing.len() == total && total > 1 || share || together >= MANY {
+            if doubtful || all_missing.len() == total && total > 1 || unusual(together, past.of) {
                 let question = Question { side, removed: going.len(), total };
                 self.state.question = Some((question, going));
                 return Err(Error::ManyRemovals { side, removed: question.removed, total });
@@ -1817,11 +1830,11 @@ impl Run<'_> {
 
 /// A collection's address, as short as a mark needs it and unreadable for
 /// others.
-fn collection_id(url: &str) -> String {
+pub(crate) fn collection_id(url: &str) -> String {
     hex(&hash(url.as_bytes()))[..32].to_owned()
 }
 
-fn new_id() -> Result<String> {
+pub(crate) fn new_id() -> Result<String> {
     let mut bytes = [0; 32];
     File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))?;
     Ok(hex(&bytes)[..32].to_owned())
@@ -1830,11 +1843,11 @@ fn new_id() -> Result<String> {
 /// Trouble that may be about a single item. Some servers fail with 500 over
 /// one they dislike; 502 and 504 come from a proxy, and then the server
 /// itself is away.
-fn about_one_item(e: &Error) -> bool {
+pub(crate) fn about_one_item(e: &Error) -> bool {
     matches!(e, Error::Forbidden | Error::NotFound | Error::TooLarge | Error::Address(_) | Error::BadAnswer(_) | Error::Status(400..=501))
 }
 
-fn server_problem(e: &Error) -> ProblemReason {
+pub(crate) fn server_problem(e: &Error) -> ProblemReason {
     if *e == Error::TooLarge { ProblemReason::TooLarge } else { ProblemReason::Server(e.clone()) }
 }
 
@@ -1870,7 +1883,7 @@ fn server_names(file: &str, extension: &str, uid: Option<&str>, contents: &Hash)
 
 /// Whether a time is at most so many seconds ago. One that is still to come
 /// is from a clock that was wrong.
-fn within(time: u64, length: u64) -> bool {
+pub(crate) fn within(time: u64, length: u64) -> bool {
     seconds().checked_sub(time).is_some_and(|age| age <= length)
 }
 
@@ -1946,12 +1959,18 @@ fn pair<'a>(these: impl Iterator<Item = (Hash, Option<&'a str>)>, those: impl It
     found
 }
 
+/// Whether so many removals within a day are more than a person mostly makes.
+pub(crate) fn unusual(removals: usize, of: usize) -> bool {
+    removals >= 5 && removals * 4 > of || removals >= 3 && removals * 2 > of || removals >= MANY
+}
+
+/// Since when the clock has run without a jump, and its last time.
+pub(crate) fn clock_after((since, last): (u64, u64), now: u64) -> (u64, u64) {
+    let jumped = now.checked_sub(last).is_none_or(|passed| passed > CLOCK_JUMP);
+    (if jumped { now } else { since }, now)
+}
+
 impl State {
-    fn look_at_clock(&mut self, now: u64) {
-        let (since, last) = self.clock;
-        let jumped = now.checked_sub(last).is_none_or(|passed| passed > CLOCK_JUMP);
-        self.clock = (if jumped { now } else { since }, now);
-    }
 
     fn removed(&mut self, side: Side) -> &mut Removed {
         match side {

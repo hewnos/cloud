@@ -10,20 +10,20 @@ mod address;
 mod dav;
 mod error;
 mod files;
+mod filesync;
 mod folder;
 mod http;
 mod login;
-#[allow(dead_code)] // Used from the next step of file sync on.
 mod plan;
 mod shape;
 mod storage;
 mod tls;
-#[allow(dead_code)] // Used from the next step of file sync on.
 mod tree;
 mod xml;
 
 pub use dav::{Changes, Client, Collection, CollectionType, Item, Listed};
 pub use error::{CertificateProblem, CertificateReason, Error, Fingerprint, Result, Side, TrustedCertificate};
+pub use filesync::{files_status, sync_files};
 pub use folder::{Answer, Conflict, LastError, Problem, ProblemReason, Question, RemovedFile, Report, Settle, Status, StoredProblem, conflicts, delete_copies, put_back, removed_files, replaced_files, settle, status, stop_syncing, sync_folder};
 pub use http::{Cancel, Options, Secret};
 pub use storage::{Entry, EntryType, FolderList, Only};

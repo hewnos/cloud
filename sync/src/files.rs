@@ -91,8 +91,8 @@ pub(crate) enum Fill<'a> {
 
 /// Contents that are safely on the disk but not in their place yet.
 pub(crate) struct Ready {
-    path: PathBuf,
-    hash: Hash,
+    pub path: PathBuf,
+    pub hash: Hash,
 }
 
 /// A folder of items, and the folders for copies from conflicts, for what
@@ -103,6 +103,11 @@ pub(crate) struct Place {
     pub removed: PathBuf,
     pub replaced: PathBuf,
     pub max: usize,
+    /// Every byte counts, line ends too.
+    exact: bool,
+    /// Where the folder is within the one that is synced. Kept files stay
+    /// apart by it.
+    below: PathBuf,
     /// Changed since the last `settle_down`.
     changed: Cell<bool>,
     /// Folders beside the state that got files since then.
@@ -117,11 +122,20 @@ pub(crate) struct Place {
 
 impl Place {
     pub fn new(folder: &Path, state: &Path, max: usize) -> Self {
-        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, changed: Cell::new(false), filled: RefCell::default(), most: (10_000, 1 << 30), exchange: true, rename_out: true }
+        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, exact: false, below: PathBuf::new(), changed: Cell::new(false), filled: RefCell::default(), most: (10_000, 1 << 30), exchange: true, rename_out: true }
+    }
+
+    /// A folder of files of any type, `below` the top of the one synced.
+    pub fn of_files(folder: &Path, state: &Path, below: &str) -> Self {
+        Self { exact: true, below: below.into(), ..Self::new(folder, state, 0) }
+    }
+
+    fn view(&self, path: &Path, max: usize) -> io::Result<Look> {
+        look_as(path, max, self.exact)
     }
 
     pub fn look(&self, file: &str) -> io::Result<Look> {
-        look(&self.folder.join(file), self.max)
+        self.view(&self.folder.join(file), self.max)
     }
 
     pub fn mark(&self) -> Option<Mark> {
@@ -173,7 +187,7 @@ impl Place {
         let result = self.swap(&moving, &target, file, new, known);
         if result.is_err() || matches!(result, Ok(Put::NotAFile)) {
             // Only what was brought here may be thrown away.
-            if matches!(look(&moving, 0)?, Look::File { hash, .. } if hash == new) {
+            if matches!(self.view(&moving, 0)?, Look::File { hash, .. } if hash == new) {
                 fs::remove_file(&moving)?;
             }
         }
@@ -193,7 +207,7 @@ impl Place {
                 Ok(()) => {
                     // Now the new contents are in place, and what was there
                     // lies at `moving`.
-                    return match look(moving, 0)? {
+                    return match self.view(moving, 0)? {
                         Look::Missing => Ok(Put::Done),
                         Look::NotAFile => {
                             renameat_with(CWD, moving, CWD, target, RenameFlags::EXCHANGE)?;
@@ -216,14 +230,14 @@ impl Place {
                         // Somebody wrote the file anew, or the disk fails.
                         let _ = rename_new(&aside, target);
                         if e.kind() == ErrorKind::AlreadyExists {
-                            if let Look::File { hash, .. } = look(&aside, 0)? {
+                            if let Look::File { hash, .. } = self.view(&aside, 0)? {
                                 self.retire(&aside, file, &hash, new, known)?;
                             }
                             continue;
                         }
                         return Err(e);
                     }
-                    return match look(&aside, 0)? {
+                    return match self.view(&aside, 0)? {
                         Look::File { hash, .. } => self.retire(&aside, file, &hash, new, known),
                         Look::Missing => Ok(Put::Done),
                         Look::NotAFile => {
@@ -252,7 +266,7 @@ impl Place {
         let moving = self.moving(known, file)?;
         rename_new(&target, &moving)?;
         self.changed.set(true);
-        let edited = match look(&moving, 0) {
+        let edited = match self.view(&moving, 0) {
             Ok(Look::File { hash, .. }) if hash == *known => {
                 self.keep_dated(&self.removed, &moving, file, &hash, false)?;
                 return Ok(Taken::Done);
@@ -280,6 +294,7 @@ impl Place {
             other => other?,
         };
         let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        let own = if self.exact { ".hewn-sync" } else { "." };
         for name in &names {
             let path = self.folder.join(name);
             if name == PART || name.starts_with(".hewn-sync.") && name.ends_with(".part") {
@@ -289,7 +304,7 @@ impl Place {
             let Some(rest) = name.strip_prefix(MOVING).and_then(|n| n.strip_suffix(".tmp")) else { continue };
             let mut parts = rest.split('-');
             let (expected, its_file) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-            let Ok(Look::File { hash, .. }) = look(&path, 0) else { continue };
+            let Ok(Look::File { hash, .. }) = self.view(&path, 0) else { continue };
             let file = known.iter().map(|k| k.0).find(|f| name_mark(f) == its_file);
             if let Some(file) = file.filter(|f| matches!(self.look(f), Ok(Look::Missing))) {
                 rename_new(&path, &self.folder.join(file))?;
@@ -299,15 +314,15 @@ impl Place {
             // Cut off between a second name and the end of the first: the
             // file is in its place as well.
             let inode = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino())).ok();
-            if names.iter().any(|n| !n.starts_with('.') && name_mark(n) == its_file && inode(&self.folder.join(n)) == inode(&path)) {
+            if names.iter().any(|n| !n.starts_with(own) && name_mark(n) == its_file && inode(&self.folder.join(n)) == inode(&path)) {
                 fs::remove_file(&path)?;
                 self.changed.set(true);
                 continue;
             }
             let unseen = known.iter().any(|k| k.1 == hash) && !known.iter().any(|k| k.1 == hash && k.2);
             let saved = known.iter().any(|k| k.1 == hash && k.2);
-            let made_room = |n: &&String| !n.starts_with('.') && name_mark(n) == its_file;
-            let file = file.map(str::to_owned).or_else(|| names.iter().find(made_room).cloned()).unwrap_or_else(|| format!("recovered.{}", extension(&path)));
+            let made_room = |n: &&String| !n.starts_with(own) && name_mark(n) == its_file;
+            let file = file.map(str::to_owned).or_else(|| names.iter().find(made_room).cloned()).unwrap_or_else(|| if self.exact { "recovered".to_owned() } else { format!("recovered.{}", extension(&path)) });
             if saved || hex(&hash) == expected && !unseen {
                 self.keep_dated(&self.replaced, &path, &file, &hash, true)?;
             } else {
@@ -365,7 +380,8 @@ impl Place {
             Fill::Ready(ready) => (ready.path, ready.hash),
             fill => {
                 let part = self.folder.join(PART);
-                let hash = write_new(&part, fill)?;
+                let (file, hash) = write_open(&part, fill, self.exact)?;
+                synced(&part, &file)?;
                 (part, hash)
             }
         };
@@ -383,7 +399,7 @@ impl Place {
         let write = || {
             let mut open = Vec::with_capacity(all.len());
             for (n, bytes) in all.iter().enumerate() {
-                let (file, hash) = write_open(&path(n), Fill::Bytes(bytes))?;
+                let (file, hash) = write_open(&path(n), Fill::Bytes(bytes), self.exact)?;
                 // Starts the writing and does not wait. Only a hint.
                 let _ = fadvise(&file, 0, None, Advice::DontNeed);
                 open.push((file, Ready { path: path(n), hash }));
@@ -417,7 +433,7 @@ impl Place {
 
     /// Moves a conflict's copy to the replaced files.
     pub fn set_aside(&self, copy: &Path, file: &str) -> io::Result<()> {
-        if let Look::File { hash, .. } = look(copy, 0)? {
+        if let Look::File { hash, .. } = self.view(copy, 0)? {
             self.keep_dated(&self.replaced, copy, file, &hash, true)?;
         }
         Ok(())
@@ -496,20 +512,20 @@ impl Place {
     }
 
     fn move_to(&self, from: &Path, base: &Path, group: PathBuf, file: &str) -> io::Result<PathBuf> {
-        private_folder(&group)?;
-        let copy = group.join(file);
+        let copy = group.join(&self.below).join(file);
+        private_folder(parent(&copy))?;
         let moved = if self.rename_out { fs::rename(from, &copy) } else { Err(ErrorKind::CrossesDevices.into()) };
         match moved {
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-                let part = group.join(PART);
+                let part = parent(&copy).join(PART);
                 write_new(&part, Fill::File(from))?;
                 fs::rename(part, &copy)?;
-                sync_folder_entry(&group)?;
+                sync_folder_entry(parent(&copy))?;
                 fs::remove_file(from)?;
             }
             other => other?,
         }
-        self.filled.borrow_mut().extend([group, base.to_owned()]);
+        self.filled.borrow_mut().extend(copy.ancestors().skip(1).take_while(|a| a.starts_with(base)).map(Path::to_owned));
         Ok(copy)
     }
 }
@@ -549,12 +565,16 @@ pub(crate) fn seconds() -> u64 {
 #[derive(Default)]
 struct Hasher {
     sha: Sha256,
+    exact: bool,
     /// A CR was read and it is not known yet what follows.
     cr: bool,
 }
 
 impl Hasher {
     fn update(&mut self, mut bytes: &[u8]) {
+        if self.exact {
+            return self.sha.update(bytes);
+        }
         while let Some(first) = bytes.first() {
             if self.cr {
                 self.cr = false;
@@ -579,6 +599,10 @@ impl Hasher {
 
 /// Reads without following links and without waiting for a pipe.
 fn look(path: &Path, max: usize) -> io::Result<Look> {
+    look_as(path, max, false)
+}
+
+fn look_as(path: &Path, max: usize, exact: bool) -> io::Result<Look> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Look::Missing),
         Err(e) => return Err(e),
@@ -595,7 +619,7 @@ fn look(path: &Path, max: usize) -> io::Result<Look> {
     if !file.metadata()?.is_file() {
         return Ok(Look::NotAFile);
     }
-    let (mut hasher, mut data, mut piece) = (Hasher::default(), Some(Vec::new()), vec![0; 64 << 10]);
+    let (mut hasher, mut data, mut piece) = (Hasher { exact, ..Hasher::default() }, Some(Vec::new()), vec![0; 64 << 10]);
     loop {
         let n = match file.read(&mut piece) {
             Ok(0) => return Ok(Look::File { hash: hasher.finish(), data }),
@@ -626,7 +650,7 @@ fn link_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Renames only if nothing has the new name.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         // A second name is never made over a file either. Without those too
         // there is only looking first.
@@ -639,22 +663,24 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 /// these are their contacts and plans. A leftover or a link with its name
 /// is removed, never written through.
 fn write_new(path: &Path, fill: Fill<'_>) -> io::Result<Hash> {
-    let (file, hash) = write_open(path, fill)?;
-    if let Err(e) = file.sync_all() {
-        let _ = fs::remove_file(path);
-        return Err(e);
-    }
+    let (file, hash) = write_open(path, fill, false)?;
+    synced(path, &file)?;
     Ok(hash)
 }
 
+/// Makes a file just written last, or removes it.
+fn synced(path: &Path, file: &File) -> io::Result<()> {
+    file.sync_all().inspect_err(|_| drop(fs::remove_file(path)))
+}
+
 /// The same, but not yet safe from a power cut: call `sync_all`.
-fn write_open(path: &Path, fill: Fill<'_>) -> io::Result<(File, Hash)> {
+fn write_open(path: &Path, fill: Fill<'_>, exact: bool) -> io::Result<(File, Hash)> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    let mut hasher = Hasher::default();
+    let mut hasher = Hasher { exact, ..Hasher::default() };
     let mut add = |bytes: &[u8]| {
         hasher.update(bytes);
         file.write_all(bytes)
@@ -796,6 +822,28 @@ mod tests {
             way(&a, &b).unwrap();
             assert!(!a.exists() && fs::read(&b).unwrap() == b"a");
         }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn files_of_any_type() {
+        let base = std::env::temp_dir().join(format!("hewn-sync-any-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let place = Place::of_files(&base.join("folder"), &base.join("state"), "in/side");
+        private_folder(&place.folder).unwrap();
+        let exactly = |bytes: &[u8]| Hash::from(Sha256::digest(bytes));
+        // Line ends are contents.
+        place.put("a", Fill::Bytes(b"1\r\n"), &[], false).unwrap();
+        assert!(matches!(place.look("a").unwrap(), Look::File { hash, .. } if hash == exactly(b"1\r\n")));
+        assert!(matches!(place.take_away("a", &exactly(b"1\n")).unwrap(), Taken::Edited));
+        let Put::Kept(copy) = place.put("a", Fill::Bytes(b"1\n"), &[exactly(b"1\n")], false).unwrap() else { panic!() };
+        // Kept with the folder it was in.
+        assert!(copy.starts_with(&place.conflicts) && copy.ends_with("in/side/a") && fs::read(copy).unwrap() == b"1\r\n");
+        fs::write(place.folder.join(".hidden"), "x").unwrap();
+        fs::rename(place.folder.join(".hidden"), place.moving(&exactly(b"x"), ".hidden").unwrap()).unwrap();
+        place.recover(&[(".hidden", exactly(b"x"), true)]).unwrap();
+        assert!(place.folder.join(".hidden").exists());
+        place.settle_down().unwrap();
         fs::remove_dir_all(&base).unwrap();
     }
 

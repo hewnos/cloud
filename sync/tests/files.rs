@@ -1,0 +1,919 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Syncing folders with files, against a small WebDAV server made up here.
+//! Its folders have tags that change with everything below them, as
+//! Nextcloud's do.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hewn_sync::*;
+
+#[derive(Clone, PartialEq, Debug)]
+enum Thing {
+    /// Its version and contents.
+    File(u64, Vec<u8>),
+    Folder(u64),
+}
+
+type Change = fn(&mut Data);
+type Hook = Box<dyn FnOnce(&mut Data) + Send>;
+
+#[derive(Default)]
+struct Data {
+    /// By path; the top is "".
+    things: BTreeMap<String, Thing>,
+    count: u64,
+    /// Method and path of each request.
+    log: Vec<String>,
+    /// Runs before the first request that starts with this.
+    hook: Option<(String, Hook)>,
+    /// Answers this status to requests that start with this.
+    refuses: Option<(String, u16)>,
+    /// Goes away after so many more requests.
+    requests_left: Option<u32>,
+    /// Saves a file but loses the answer, once.
+    loses_answer: bool,
+    /// Gives no tag for what is sent.
+    no_tag: bool,
+}
+
+type Shared = Arc<Mutex<Data>>;
+
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+impl Data {
+    fn touch(&mut self, path: &str) {
+        let mut at = path;
+        while !at.is_empty() {
+            at = split(at).0;
+            self.count += 1;
+            self.things.insert(at.to_owned(), Thing::Folder(self.count));
+        }
+    }
+
+    fn put(&mut self, path: &str, contents: &[u8]) {
+        self.count += 1;
+        self.things.insert(path.into(), Thing::File(self.count, contents.into()));
+        self.touch(path);
+    }
+
+    fn folder(&mut self, path: &str) {
+        self.count += 1;
+        self.things.insert(path.into(), Thing::Folder(self.count));
+        self.touch(path);
+    }
+
+    fn remove(&mut self, path: &str) {
+        let inner = format!("{path}/");
+        self.things.retain(|p, _| p != path && !p.starts_with(&inner));
+        self.touch(path);
+    }
+
+    /// Everything but the versions.
+    fn all(&self) -> BTreeMap<String, Option<Vec<u8>>> {
+        self.things.iter().filter(|(path, _)| !path.is_empty()).map(|(path, thing)| (path.clone(), if let Thing::File(_, contents) = thing { Some(contents.clone()) } else { None })).collect()
+    }
+}
+
+fn encode(path: &str) -> String {
+    path.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_./".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn decode(text: &str) -> String {
+    let (mut out, mut bytes) = (Vec::new(), text.bytes());
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn serve(data: &Shared) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/files/", listener.local_addr().unwrap());
+    let data = data.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            one(stream, &mut data.lock().unwrap());
+        }
+    });
+    address
+}
+
+fn one(stream: TcpStream, data: &mut Data) {
+    if let Some(left) = &mut data.requests_left {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
+    }
+    let mut reader = BufReader::new(stream);
+    let (mut head, mut line) = (Vec::new(), String::new());
+    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+        head.push(line.trim().to_owned());
+        line.clear();
+    }
+    let Some(first) = head.first() else { return };
+    let header = |name: &str| head.iter().find_map(|h| h.split_once(": ").filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_owned()));
+    if header("expect").is_some() {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    let mut body = vec![0; header("content-length").map_or(0, |l| l.parse().unwrap())];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let mut words = first.split(' ');
+    let (method, path) = (words.next().unwrap(), words.next().unwrap());
+    let path = decode(path.strip_prefix("/files/").unwrap()).trim_end_matches('/').to_owned();
+    let request = format!("{method} {path}");
+    data.log.push(request.clone());
+    if let Some((_, hook)) = data.hook.take_if(|(at, _)| request.starts_with(at.as_str())) {
+        hook(data);
+    }
+    let tag = data.things.get(&path).and_then(|t| if let Thing::File(n, _) = t { Some(format!("\"{n}\"")) } else { None });
+    let folder_there = matches!(data.things.get(split(&path).0), Some(Thing::Folder(_)));
+    let nothing = |status: u16| (status, String::new(), Vec::new());
+    let (status, headers, answer) = match method {
+        _ if data.refuses.as_ref().is_some_and(|(at, _)| request.starts_with(at.as_str())) => nothing(data.refuses.as_ref().unwrap().1),
+        "PROPFIND" => match data.things.get(&path) {
+            Some(Thing::Folder(_)) => {
+                let entry = |p: &str, thing: &Thing| match thing {
+                    Thing::File(n, contents) => format!("<d:response><d:href>/files/{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"{n}\"</d:getetag><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", encode(p), contents.len()),
+                    Thing::Folder(n) => format!("<d:response><d:href>/files/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>\"{n}\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", encode(p)),
+                };
+                let inside: String = data.things.iter().filter(|(p, _)| **p == path || !p.is_empty() && split(p).0 == path).map(|(p, t)| entry(p, t)).collect();
+                (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}</d:multistatus>"#, inside.replace("/files//", "/files/")).into_bytes())
+            }
+            _ => nothing(404),
+        },
+        _ if header("if-match").is_some_and(|m| Some(m) != tag) || header("if-none-match").is_some() && data.things.contains_key(&path) => nothing(412),
+        "GET" => match data.things.get(&path) {
+            Some(Thing::File(n, contents)) => (200, format!("ETag: \"{n}\"\r\n"), contents.clone()),
+            _ => nothing(404),
+        },
+        "PUT" if !folder_there => nothing(409),
+        "PUT" => {
+            data.put(&path, &body);
+            if std::mem::take(&mut data.loses_answer) {
+                return;
+            }
+            let Thing::File(n, _) = data.things[&path] else { panic!() };
+            (201, if data.no_tag { String::new() } else { format!("ETag: \"{n}\"\r\n") }, Vec::new())
+        }
+        "MKCOL" if data.things.contains_key(&path) => nothing(405),
+        "MKCOL" if !folder_there => nothing(409),
+        "MKCOL" => {
+            data.folder(&path);
+            nothing(201)
+        }
+        "DELETE" if !data.things.contains_key(&path) => nothing(404),
+        "DELETE" => {
+            data.remove(&path);
+            nothing(204)
+        }
+        _ => nothing(405),
+    };
+    let _ = write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n", answer.len());
+    let _ = reader.get_mut().write_all(&answer);
+}
+
+struct Computer {
+    base: PathBuf,
+    client: Client,
+    remote: String,
+}
+
+const HERE: Side = Side::ThisComputer;
+
+impl Computer {
+    fn new(address: &str) -> Self {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("files-{}-{}", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        Self::at(base, address)
+    }
+
+    fn at(base: PathBuf, address: &str) -> Self {
+        let options = Options { allow_plain_http_to_this_computer: true, ..Options::default() };
+        Self { base, client: Client::new(address, "anna", &Secret::new("only-for-the-testbed"), options).unwrap(), remote: address.into() }
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.base.join("folder")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.base.join("state/files")
+    }
+
+    fn file(&self, path: &str) -> PathBuf {
+        self.folder().join(path)
+    }
+
+    fn write(&self, path: &str, contents: &str) {
+        fs::create_dir_all(self.file(path).parent().unwrap()).unwrap();
+        fs::write(self.file(path), contents).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.file(path)).unwrap()
+    }
+
+    fn sync_with(&self, answer: Answer) -> Result<Report> {
+        sync_files(&self.client, &self.remote, &self.folder(), &self.state(), answer)
+    }
+
+    fn sync(&self) -> Report {
+        self.sync_with(Answer::None).unwrap()
+    }
+
+    /// Says yes to every question.
+    fn agree(&self) -> Result<Report> {
+        let mut answer = Answer::None;
+        loop {
+            match self.sync_with(answer) {
+                Err(Error::ManyRemovals { side, .. }) => answer = Answer::Remove { side },
+                other => return other,
+            }
+        }
+    }
+
+    fn all(&self) -> BTreeMap<String, Option<Vec<u8>>> {
+        walk(&self.folder()).into_iter().filter(|(path, _)| !path.contains(".hewn-sync")).collect()
+    }
+
+    fn hidden(&self) -> Vec<String> {
+        walk(&self.folder()).into_keys().filter(|path| path.contains(".hewn-sync") && path != ".hewn-sync").collect()
+    }
+
+    /// Contents kept beside the state.
+    fn kept(&self, what: &str) -> BTreeMap<String, String> {
+        walk(&self.base.join(format!("state/files.{what}"))).into_iter().filter_map(|(path, contents)| Some((path.split_once('/')?.1.to_owned(), String::from_utf8(contents?).unwrap()))).collect()
+    }
+
+    fn status(&self) -> Status {
+        files_status(&self.remote, &self.state()).unwrap()
+    }
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn walk(top: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut all = BTreeMap::new();
+    let mut open = vec![(top.to_owned(), String::new())];
+    while let Some((folder, path)) = open.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = format!("{path}{}", entry.file_name().into_string().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                open.push((entry.path(), format!("{path}/")));
+                all.insert(path, None);
+            } else if entry.file_type().unwrap().is_file() {
+                all.insert(path, Some(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    all
+}
+
+fn start(files: &[&str]) -> (Shared, Computer) {
+    let data = Shared::default();
+    {
+        let mut data = data.lock().unwrap();
+        data.folder("");
+        for path in files {
+            let mut at = String::new();
+            for name in split(path).0.split('/').filter(|n| !n.is_empty()) {
+                at = if at.is_empty() { name.to_owned() } else { format!("{at}/{name}") };
+                if !data.things.contains_key(&at) {
+                    data.folder(&at);
+                }
+            }
+            data.put(path, format!("first {path}").as_bytes());
+        }
+    }
+    let address = serve(&data);
+    (data, Computer::new(&address))
+}
+
+fn same(data: &Shared, a: &Computer) {
+    assert_eq!(a.all(), data.lock().unwrap().all());
+    assert_eq!(a.hidden(), Vec::<String>::new());
+}
+
+fn quiet(data: &Shared, a: &Computer) {
+    same(data, a);
+    assert_eq!(a.sync(), Report::default());
+    same(data, a);
+}
+
+#[test]
+fn both_ways() {
+    let (data, a) = start(&["a.txt", "Fotos/2023/Träume #1.jpg", "Fotos/b.txt", "c/d.txt"]);
+    data.lock().unwrap().folder("empty");
+    data.lock().unwrap().put("nothing", b"");
+    assert_eq!(a.sync().received.len(), 5);
+    quiet(&data, &a);
+    // The time it was changed comes along.
+    let modified = fs::metadata(a.file("a.txt")).unwrap().modified().unwrap();
+    assert_eq!(modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000);
+
+    a.write("a.txt", "edited\r\nhere");
+    a.write("new/deep/er/x.bin", "x");
+    fs::create_dir(a.file("new/empty")).unwrap();
+    fs::remove_file(a.file("c/d.txt")).unwrap();
+    data.lock().unwrap().put("Fotos/b.txt", b"edited there");
+    data.lock().unwrap().remove("Fotos/2023");
+    let report = a.sync();
+    assert_eq!((report.sent, report.received), (vec!["a.txt".to_owned(), "new/deep/er/x.bin".into()], vec!["Fotos/b.txt".to_owned()]));
+    assert_eq!((report.removed_here, report.removed_there), (vec!["Fotos/2023/Träume #1.jpg".to_owned()], vec!["c/d.txt".to_owned()]));
+    assert_eq!((report.conflicts.len(), report.problems.len()), (0, 0));
+    quiet(&data, &a);
+    assert_eq!(a.kept("removed"), BTreeMap::from([("Fotos/2023/Träume #1.jpg".to_owned(), "first Fotos/2023/Träume #1.jpg".to_owned())]));
+    assert_eq!(a.kept("replaced"), BTreeMap::from([("Fotos/b.txt".to_owned(), "first Fotos/b.txt".to_owned())]));
+    // A line end is a change.
+    a.write("a.txt", "edited\nhere");
+    assert_eq!(a.sync().sent, ["a.txt"]);
+    quiet(&data, &a);
+}
+
+/// Folders in which nothing changed are not listed again.
+#[test]
+fn only_what_changed_is_asked_for() {
+    let (data, a) = start(&["a/1", "a/b/2", "c/3", "c/d/4", "e/5"]);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().log.clear();
+    a.sync();
+    assert_eq!(data.lock().unwrap().log, ["PROPFIND "]);
+    data.lock().unwrap().put("c/d/4", b"new");
+    data.lock().unwrap().log.clear();
+    a.sync();
+    let log = std::mem::take(&mut data.lock().unwrap().log);
+    assert_eq!(log, ["PROPFIND ", "PROPFIND c", "PROPFIND c/d", "GET c/d/4"]);
+    quiet(&data, &a);
+}
+
+#[test]
+fn changed_on_both_sides() {
+    let (data, a) = start(&["x/a.txt", "x/b.txt", "x/c.txt"]);
+    a.sync();
+    a.write("x/a.txt", "mine");
+    data.lock().unwrap().put("x/a.txt", b"theirs");
+    // Changed on one side, removed on the other: the change stays.
+    a.write("x/b.txt", "mine");
+    data.lock().unwrap().remove("x/b.txt");
+    fs::remove_file(a.file("x/c.txt")).unwrap();
+    data.lock().unwrap().put("x/c.txt", b"theirs");
+    let report = a.sync();
+    assert_eq!((report.conflicts.len(), report.conflicts[0].file.as_str(), fs::read_to_string(&report.conflicts[0].copy).unwrap()), (1, "x/a.txt", "mine".to_owned()));
+    assert_eq!((a.read("x/a.txt"), a.read("x/b.txt"), a.read("x/c.txt")), ("theirs".into(), "mine".into(), "theirs".into()));
+    quiet(&data, &a);
+}
+
+/// The first sync with files on both sides removes nothing.
+#[test]
+fn a_folder_that_is_there_already() {
+    let (data, a) = start(&["same.txt", "other.txt", "x/there.txt"]);
+    a.write("same.txt", "first same.txt");
+    a.write("other.txt", "mine");
+    a.write("x/here.txt", "mine");
+    let report = a.sync();
+    assert_eq!((report.conflicts.len(), report.removed_here.len(), report.removed_there.len()), (1, 0, 0));
+    quiet(&data, &a);
+    assert_eq!(a.all().len(), 5);
+    // And so after the state is lost.
+    fs::remove_file(a.state()).unwrap();
+    a.sync();
+    quiet(&data, &a);
+}
+
+#[test]
+fn a_file_for_a_folder_and_the_other_way_round() {
+    let (data, a) = start(&["a", "b/x", "c", "d/x", "e", "f/x", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12"]);
+    a.sync();
+    fs::remove_file(a.file("a")).unwrap();
+    a.write("a/new", "in a folder now");
+    fs::remove_dir_all(a.file("b")).unwrap();
+    a.write("b", "a file now");
+    {
+        let mut data = data.lock().unwrap();
+        data.remove("c");
+        data.folder("c");
+        data.put("c/new", b"in a folder now");
+        data.remove("d");
+        data.put("d", b"a file now");
+        // Both at once, against each other.
+        data.remove("e");
+        data.folder("e");
+        data.put("e/new", b"in a folder now");
+        data.remove("f");
+        data.put("f", b"a file now");
+    }
+    a.write("e", "edited");
+    a.write("f/x", "edited");
+    let report = a.agree().unwrap();
+    assert_eq!(report.problems, []);
+    quiet(&data, &a);
+    assert_eq!((a.read("a/new"), a.read("b"), a.read("c/new"), a.read("d")), ("in a folder now".into(), "a file now".into(), "in a folder now".into(), "a file now".into()));
+    assert_eq!((a.read("e-2"), a.read("f-2/x"), a.read("f"), a.read("e/new")), ("edited".into(), "edited".into(), "a file now".into(), "in a folder now".into()));
+}
+
+#[test]
+fn many_removals_are_a_question() {
+    for (restore, here) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (data, a) = start(&["a/1", "a/2", "a/b/3", "4", "5", "6"]);
+        a.sync();
+        a.sync();
+        let side = if here { HERE } else { Side::Server };
+        if here {
+            data.lock().unwrap().remove("a");
+        } else {
+            fs::remove_dir_all(a.file("a")).unwrap();
+        }
+        let asked = Err(Error::ManyRemovals { side, removed: 3, total: 6 });
+        // Half of six is a quarter of them and more, but not five.
+        assert_ne!(a.sync_with(Answer::None), asked);
+        quiet(&data, &a);
+        if here {
+            data.lock().unwrap().remove("4");
+        } else {
+            fs::remove_file(a.file("4")).unwrap();
+        }
+        assert_eq!(a.sync_with(Answer::None), Err(Error::ManyRemovals { side, removed: 1, total: 3 }));
+        let question = a.status().question.unwrap();
+        assert_eq!((question.side, question.removed, question.total, a.status().last_error.unwrap().code.as_str()), (side, 1, 3, "many-removals"));
+        // An answer about the other side is none.
+        let other = if here { Side::Server } else { HERE };
+        assert!(a.sync_with(Answer::Remove { side: other }).is_err());
+        // The answer holds although the run fails.
+        data.lock().unwrap().requests_left = Some(0);
+        assert!(a.sync_with(if restore { Answer::Restore { side } } else { Answer::Remove { side } }).is_err());
+        data.lock().unwrap().requests_left = None;
+        a.sync();
+        assert_eq!(a.file("4").exists(), restore);
+        quiet(&data, &a);
+        assert_eq!(a.status().question, None);
+    }
+}
+
+/// All folders come back too, also empty ones.
+#[test]
+fn putting_a_tree_back() {
+    for here in [true, false] {
+        let (data, a) = start(&["a/1", "a/b/2", "a/b/c/3"]);
+        data.lock().unwrap().folder("a/empty");
+        a.sync();
+        a.sync();
+        let before = a.all();
+        if here {
+            data.lock().unwrap().remove("a");
+        } else {
+            fs::remove_dir_all(a.file("a")).unwrap();
+        }
+        let side = if here { HERE } else { Side::Server };
+        assert_eq!(a.sync_with(Answer::None), Err(Error::ManyRemovals { side, removed: 3, total: 3 }));
+        a.sync_with(Answer::Restore { side }).unwrap();
+        assert_eq!(a.all(), before);
+        quiet(&data, &a);
+    }
+}
+
+#[test]
+fn another_folder_is_no_empty_one() {
+    let (data, a) = start(&["a/1", "2"]);
+    a.sync();
+    fs::rename(a.folder(), a.base.join("drive")).unwrap();
+    assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
+    assert!(!a.folder().exists(), "made in its place");
+    fs::create_dir(a.folder()).unwrap();
+    assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
+    assert_eq!(a.status().last_error.unwrap().code, "other-folder");
+    assert_eq!(data.lock().unwrap().all().len(), 3);
+    fs::remove_dir(a.folder()).unwrap();
+    fs::rename(a.base.join("drive"), a.folder()).unwrap();
+    quiet(&data, &a);
+
+    // Put back from a backup: older than the state.
+    assert!(std::process::Command::new("cp").arg("-a").arg(a.folder()).arg(a.base.join("backup")).status().unwrap().success());
+    data.lock().unwrap().put("2", b"newer");
+    a.sync();
+    fs::rename(a.folder(), a.base.join("broken")).unwrap();
+    fs::rename(a.base.join("backup"), a.folder()).unwrap();
+    assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
+    a.sync_with(Answer::UseThisFolder).unwrap();
+    assert_eq!((a.read("2"), a.kept("conflicts")["2"].as_str()), ("newer".into(), "first 2"));
+    quiet(&data, &a);
+    // Only the mark is lost: all else shows that it is the one.
+    fs::remove_file(a.file(".hewn-sync")).unwrap();
+    quiet(&data, &a);
+
+    // Another part of the server may not have it.
+    let other = Computer::at(a.base.join("other"), &format!("{}a/", a.remote));
+    fs::create_dir_all(&other.base).unwrap();
+    assert_eq!(sync_files(&other.client, &other.remote, &a.folder(), &other.state(), Answer::None), Err(Error::FolderTaken));
+}
+
+/// Changed by somebody in the very moment.
+#[test]
+fn someone_is_quicker() {
+    let there: [(&str, Change); 6] = [
+        ("PUT x/a", |d| d.put("x/a", b"quicker")),
+        ("DELETE x/b", |d| d.put("x/b", b"quicker")),
+        ("GET x/c", |d| d.put("x/c", b"quicker")),
+        ("GET x/c", |d| d.remove("x/c")),
+        ("PUT x/new", |d| d.put("x/new", b"quicker")),
+        ("PUT x/a", |d| d.remove("x")),
+    ];
+    for (at, hook) in there {
+        let (data, a) = start(&["x/a", "x/b", "x/c", "y1", "y2", "y3", "y4", "y5", "y6", "y7", "y8", "y9"]);
+        a.sync();
+        a.write("x/a", "mine");
+        a.write("x/new", "mine");
+        fs::remove_file(a.file("x/b")).unwrap();
+        data.lock().unwrap().put("x/c", b"theirs");
+        data.lock().unwrap().hook = Some((at.into(), Box::new(hook)));
+        a.agree().unwrap();
+        a.agree().unwrap();
+        assert!(data.lock().unwrap().hook.is_none(), "{at}");
+        quiet(&data, &a);
+        let all: Vec<String> = a.all().into_values().flatten().map(|c| String::from_utf8(c).unwrap()).chain(a.kept("conflicts").into_values()).collect();
+        assert_eq!(all.iter().filter(|c| *c == "mine").count(), 2, "{at}: {all:?}");
+    }
+}
+
+/// Changed here while the run is at work.
+#[test]
+fn edits_during_a_sync() {
+    let (data, a) = start(&["x/a", "x/b", "x/c", "y1", "y2", "y3", "y4", "y5", "y6"]);
+    a.sync();
+    data.lock().unwrap().put("x/a", b"theirs");
+    data.lock().unwrap().remove("x/b");
+    a.write("x/c", "one");
+    let folder = a.folder();
+    data.lock().unwrap().hook = Some(("GET x/a".into(), Box::new(move |_| {
+        for name in ["a", "b", "c"] {
+            fs::write(folder.join("x").join(name), format!("late {name}")).unwrap();
+        }
+    })));
+    a.sync();
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!((a.read("x/a"), a.kept("conflicts")["x/a"].as_str()), ("theirs".into(), "late a"));
+    assert_eq!((a.read("x/b"), a.read("x/c")), ("late b".into(), "late c".into()));
+}
+
+/// The folder a file goes to is exchanged for a link just then.
+#[test]
+fn nothing_is_written_through_a_link() {
+    let (data, a) = start(&["x/a", "y"]);
+    a.sync();
+    let outside = a.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("a"), "not ours").unwrap();
+    data.lock().unwrap().put("x/a", b"theirs");
+    data.lock().unwrap().put("x/new", b"theirs");
+    let (folder, target) = (a.folder(), outside.clone());
+    data.lock().unwrap().hook = Some(("PROPFIND x".into(), Box::new(move |_| {
+        fs::rename(folder.join("x"), folder.join("moved")).unwrap();
+        std::os::unix::fs::symlink(target, folder.join("x")).unwrap();
+    })));
+    let report = a.sync();
+    assert!(report.problems.iter().any(|p| p.file == "x" && p.reason == ProblemReason::NotAFile), "{report:?}");
+    assert_eq!(walk(&outside), BTreeMap::from([("a".to_owned(), Some(b"not ours".to_vec()))]));
+    assert_eq!(data.lock().unwrap().all()["x/a"].as_deref(), Some(&b"theirs"[..]), "removed there");
+}
+
+#[test]
+fn one_failure_does_not_stop_the_rest() {
+    let (data, a) = start(&["x/a", "x/b", "y/c"]);
+    a.sync();
+    data.lock().unwrap().put("x/a", b"theirs");
+    data.lock().unwrap().put("y/c", b"theirs");
+    a.write("x/b", "mine");
+    a.write("y/new", "mine");
+    data.lock().unwrap().refuses = Some(("GET x/a".into(), 403));
+    let report = a.sync();
+    assert_eq!(report.problems, [Problem { file: "x/a".into(), reason: ProblemReason::Server(Error::Forbidden) }]);
+    assert_eq!((report.sent.len(), report.received.len(), a.status().problems[0].code.as_str()), (2, 1, "forbidden"));
+    // It is not forgotten, although the folders look the same by now.
+    a.sync();
+    data.lock().unwrap().refuses = None;
+    assert_eq!(a.sync().received, ["x/a"]);
+    quiet(&data, &a);
+    // A folder that cannot be listed is not empty.
+    data.lock().unwrap().put("y/c", b"again");
+    data.lock().unwrap().refuses = Some(("PROPFIND y".into(), 500));
+    let report = a.sync();
+    assert_eq!((report.removed_here.len(), report.problems.is_empty()), (0, false));
+    data.lock().unwrap().refuses = None;
+    a.sync();
+    quiet(&data, &a);
+    // The server is full: what it has still comes.
+    data.lock().unwrap().refuses = Some(("PUT".into(), 507));
+    data.lock().unwrap().put("y/c", b"once more");
+    a.write("1", "mine");
+    a.write("2", "mine");
+    assert_eq!(a.sync_with(Answer::None), Err(Error::ServerFull));
+    assert_eq!(a.read("y/c"), "once more");
+    data.lock().unwrap().refuses = None;
+    a.sync();
+    quiet(&data, &a);
+}
+
+#[test]
+fn things_that_are_no_files() {
+    let (data, a) = start(&["x/a", "y"]);
+    a.sync();
+    std::os::unix::fs::symlink("/etc/hostname", a.file("link")).unwrap();
+    a.write("x/film.part", "half");
+    assert_eq!(a.sync(), Report::default());
+    fs::remove_file(a.file("y")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", a.file("y")).unwrap();
+    let report = a.sync();
+    assert_eq!(report.problems, [Problem { file: "y".into(), reason: ProblemReason::NotAFile }]);
+    assert!(data.lock().unwrap().all().contains_key("y"));
+    fs::remove_file(a.file("y")).unwrap();
+    fs::remove_file(a.file("link")).unwrap();
+    // The folder is gone there, but something not synced is in it here.
+    data.lock().unwrap().remove("x");
+    data.lock().unwrap().remove("y");
+    let report = a.agree().unwrap();
+    assert_eq!(report.problems, [Problem { file: "x".into(), reason: ProblemReason::NotEmpty }]);
+    a.sync();
+    assert!(a.file("x/film.part").exists() && data.lock().unwrap().all().is_empty());
+    fs::remove_file(a.file("x/film.part")).unwrap();
+    a.sync();
+    quiet(&data, &a);
+}
+
+/// Permissions of a file stay when a new version comes.
+#[test]
+fn permissions_stay() {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, a) = start(&["run.sh"]);
+    a.sync();
+    fs::set_permissions(a.file("run.sh"), fs::Permissions::from_mode(0o750)).unwrap();
+    data.lock().unwrap().put("run.sh", b"newer");
+    a.sync();
+    assert_eq!((a.read("run.sh").as_str(), fs::metadata(a.file("run.sh")).unwrap().permissions().mode() & 0o777), ("newer", 0o750));
+    quiet(&data, &a);
+}
+
+#[test]
+fn an_answer_that_never_came() {
+    let (data, a) = start(&["x"]);
+    a.sync();
+    a.write("new", "mine");
+    data.lock().unwrap().loses_answer = true;
+    let _ = a.sync_with(Answer::None);
+    let report = a.sync();
+    assert_eq!((report.conflicts.len(), report.problems.len()), (0, 0));
+    quiet(&data, &a);
+    // No tag for what was sent.
+    data.lock().unwrap().no_tag = true;
+    a.write("new", "again");
+    a.sync();
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!(a.kept("conflicts").len(), 0);
+}
+
+/// More files than are made safe at once.
+#[test]
+fn many_files() {
+    let names: Vec<String> = (0..130).map(|i| format!("{}/{i}.txt", i % 7)).collect();
+    let (data, a) = start(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(a.sync().received.len(), 130);
+    quiet(&data, &a);
+    names.iter().for_each(|name| a.write(name, "edited"));
+    assert_eq!(a.sync().sent.len(), 130);
+    quiet(&data, &a);
+}
+
+/// Two computers change things at random, with a server that fails now and
+/// then. In the end all are the same, and no text that nobody removed is
+/// lost.
+#[test]
+fn two_computers_at_random() {
+    let number = |what: &str, or: u64| std::env::var(what).map_or(or, |s| s.parse().unwrap());
+    let first = number("HEWN_SYNC_FIRST_SEED", 1);
+    for seed in first..first + number("HEWN_SYNC_SEEDS", 15) {
+        let mut x: u64 = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let (data, a) = start(&["p", "q/p", "q/q/r", "r/r"]);
+        let b = Computer::new(&a.remote);
+        a.sync();
+        b.sync();
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        let mut log = Vec::new();
+        for step in 0..40 {
+            let c = if next(2) == 0 { &a } else { &b };
+            let folders: Vec<String> = std::iter::once(String::new()).chain(c.all().into_iter().filter(|(_, t)| t.is_none()).map(|(p, _)| format!("{p}/"))).collect();
+            let path = format!("{}{}", folders[next(folders.len())], ["p", "q", "r"][next(3)]);
+            let what = next(10);
+            log.push(format!("{step}: {} {what} {path}", if std::ptr::eq(c, &a) { "a" } else { "b" }));
+            let gone = |live: &mut BTreeSet<String>| {
+                let inner = format!("{path}/");
+                for (p, t) in c.all() {
+                    if p == path || p.starts_with(&inner) {
+                        t.map(|t| live.remove(std::str::from_utf8(&t).unwrap()));
+                    }
+                }
+                let _ = fs::remove_file(c.file(&path));
+                let _ = fs::remove_dir_all(c.file(&path));
+            };
+            match what {
+                0..=2 => {
+                    gone(&mut live);
+                    let text = format!("{seed}-{step}");
+                    c.write(&path, &text);
+                    live.insert(text);
+                }
+                3 => {
+                    gone(&mut live);
+                    fs::create_dir(c.file(&path)).unwrap();
+                }
+                4 => gone(&mut live),
+                5 => {
+                    let to = c.file(["p", "q", "r"][next(3)]);
+                    if !to.exists() {
+                        let _ = fs::rename(c.file(&path), to);
+                    }
+                }
+                _ => {
+                    data.lock().unwrap().requests_left = (next(4) == 0).then(|| next(8) as u32);
+                    log.push(format!("   {:?}", c.agree()));
+                    data.lock().unwrap().requests_left = None;
+                }
+            }
+            let everything: BTreeSet<String> = [&a, &b].iter().flat_map(|c| c.all().into_values().flatten().map(|t| String::from_utf8(t).unwrap()).chain(["conflicts", "removed", "replaced"].iter().flat_map(|k| c.kept(k).into_values())).collect::<Vec<_>>()).chain(data.lock().unwrap().all().into_values().flatten().map(|t| String::from_utf8(t).unwrap())).collect();
+            let lost: Vec<&String> = live.iter().filter(|t| !everything.contains(*t)).collect();
+            assert!(lost.is_empty(), "seed {seed}: lost {lost:?}\n{}", log.join("\n"));
+        }
+        for _ in 0..3 {
+            for c in [&a, &b] {
+                log.push(format!("end {:?}", c.agree()));
+            }
+        }
+        assert_eq!(a.all(), b.all(), "seed {seed}\n{}", log.join("\n"));
+        same(&data, &a);
+        assert_eq!((a.agree(), b.agree()), (Ok(Report::default()), Ok(Report::default())), "seed {seed}\n{}", log.join("\n"));
+    }
+}
+
+/// A file became an empty folder: nothing but the folder itself tells.
+#[test]
+fn a_file_becomes_an_empty_folder() {
+    let (data, a) = start(&["x/a", "x/b", "x/c", "x/d", "x/e", "x/f", "x/g", "x/h", "x/i"]);
+    let b = Computer::new(&a.remote);
+    a.sync();
+    b.sync();
+    fs::remove_file(a.file("x/a")).unwrap();
+    fs::create_dir(a.file("x/a")).unwrap();
+    a.sync();
+    b.sync();
+    assert_eq!(b.all()["x/a"], None);
+    quiet(&data, &a);
+    quiet(&data, &b);
+}
+
+/// Only for `cut_off_at_every_step`: one sync in a process of its own.
+#[test]
+fn child() {
+    let Ok(base) = std::env::var("FILES_BASE") else { return };
+    let a = Computer::at(base.into(), &std::env::var("FILES_ADDRESS").unwrap());
+    println!("child: {:?}", a.agree());
+    std::mem::forget(a);
+}
+
+/// Something of everything a sync can have to do.
+fn prepare() -> (Shared, Computer) {
+    let (data, a) = start(&["a/get", "a/send", "a/both", "a/gone here", "a/gone there", "b/c/gone there", "d/gone here", "file", "e/x", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"]);
+    a.sync();
+    {
+        let mut data = data.lock().unwrap();
+        data.put("a/get", b"get theirs");
+        data.put("a/both", b"both theirs");
+        data.remove("a/gone there");
+        data.remove("b");
+        data.folder("n");
+        data.put("n/new", b"new theirs");
+        data.remove("e");
+        data.put("e", b"file theirs");
+    }
+    a.write("a/send", "send mine");
+    a.write("a/both", "both mine");
+    fs::remove_file(a.file("a/gone here")).unwrap();
+    fs::remove_dir_all(a.file("d")).unwrap();
+    a.write("m/new", "new mine");
+    fs::remove_file(a.file("file")).unwrap();
+    a.write("file/in", "in a folder mine");
+    a.write("e/x", "aside mine");
+    (data, a)
+}
+
+/// What must be so in the end, whatever happened on the way.
+fn check(data: &Shared, a: &Computer, at: &str, bad: &mut Vec<String>) {
+    let mut results = Vec::new();
+    for _ in 0..3 {
+        results.push(a.agree());
+    }
+    let mut must = |good: bool, what: &str| if !good { bad.push(format!("{at}: {what} {results:?}")) };
+    let there = data.lock().unwrap().all();
+    must(results[2] == Ok(Report::default()), "not quiet");
+    must(a.all() == there, "the sides differ");
+    must(a.hidden().is_empty(), "something hidden is left");
+    let text = |path: &str| there.get(path).and_then(|t| t.clone()).map(|t| String::from_utf8(t).unwrap()).unwrap_or_default();
+    for (path, contents) in [("a/get", "get theirs"), ("a/send", "send mine"), ("a/both", "both theirs"), ("n/new", "new theirs"), ("m/new", "new mine"), ("file/in", "in a folder mine"), ("e", "file theirs"), ("e-2/x", "aside mine")] {
+        must(text(path) == contents, path);
+    }
+    must(there.len() == 22, &format!("{} things there: {:?}", there.len(), there.keys()));
+    let copies = a.kept("conflicts");
+    must(copies.len() == 1 && copies.get("a/both").is_some_and(|c| c == "both mine"), &format!("the copies: {copies:?}"));
+    let removed = a.kept("removed");
+    must(removed.contains_key("a/gone there") && removed.contains_key("b/c/gone there"), &format!("the removed files: {:?}", removed.keys()));
+}
+
+/// Runs the child with a call to the system killed, or failing.
+fn strace(a: &Computer, call: &str, inject: &str, n: usize, exchange: bool) -> bool {
+    let trace = a.base.join("trace");
+    let mut s = std::process::Command::new("strace");
+    s.args(["-f", "-o"]).arg(&trace).args(["-e", &format!("trace={call},renameat2")]);
+    if !exchange {
+        s.args(["-e", "inject=renameat2:error=EINVAL"]);
+    }
+    s.args(["-e", &format!("inject={call}:{inject}:when={n}")]);
+    s.arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]);
+    s.env("FILES_BASE", &a.base).env("FILES_ADDRESS", &a.remote);
+    let out = s.output().unwrap();
+    if inject.starts_with("signal") {
+        !String::from_utf8_lossy(&out.stdout).contains("child: ")
+    } else {
+        fs::read_to_string(trace).unwrap().lines().any(|l| l.contains("INJECTED") && l.contains(inject.trim_start_matches("error=")) && l.contains(&format!("{call}(")))
+    }
+}
+
+fn at_every_step(calls: &[(&str, &str)]) {
+    let (mut bad, mut count) = (Vec::new(), 0);
+    for exchange in [true, false] {
+        for (call, inject) in calls {
+            if !exchange && *call == "renameat2" {
+                continue;
+            }
+            for n in 1..600 {
+                let (data, a) = prepare();
+                let hit = strace(&a, call, inject, n, exchange);
+                check(&data, &a, &format!("exchange {exchange} {call} {inject} {n}"), &mut bad);
+                if !hit {
+                    println!("exchange {exchange} {call} {inject}: {n} calls");
+                    break;
+                }
+                count += 1;
+            }
+        }
+    }
+    println!("{count} times");
+    bad.iter().for_each(|b| println!("BAD {b}"));
+    assert!(bad.is_empty());
+}
+
+#[test]
+fn prepared_and_not_cut_off() {
+    let (data, a) = prepare();
+    let mut bad = Vec::new();
+    check(&data, &a, "whole", &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+#[ignore = "takes minutes and needs strace"]
+fn cut_off_at_every_step() {
+    at_every_step(&["renameat2", "rename", "unlink", "unlinkat", "linkat", "link", "mkdir", "mkdirat", "fsync", "pwrite64", "ftruncate", "connect", "recvfrom"].map(|call| (call, "signal=KILL")));
+}
+
+#[test]
+#[ignore = "takes minutes and needs strace"]
+fn every_call_to_the_disk_fails_once() {
+    at_every_step(&[("renameat2", "error=EIO"), ("rename", "error=ENOSPC"), ("rename", "error=EXDEV"), ("unlink", "error=EIO"), ("unlinkat", "error=EIO"), ("mkdir", "error=ENOSPC"), ("mkdirat", "error=ENOSPC"), ("fsync", "error=EIO"), ("fsync", "error=ENOSPC"), ("pwrite64", "error=ENOSPC"), ("fchmod", "error=EPERM")]);
+}
