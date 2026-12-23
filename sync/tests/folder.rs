@@ -4334,3 +4334,23 @@ fn r7_ten_broken_items_and_no_other() {
     names[..10].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mine")));
     assert_eq!(a.sync().problems.len(), 10);
 }
+
+/// A new contact reaches the server, but its answer is lost. Then the file
+/// is moved over a contact without a UID.
+#[test]
+fn r7_sent_unnoticed_and_moved_over_another() {
+    let (data, a) = contacts();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+    }
+    a.sync();
+    a.sync();
+    a.write("new.vcf", &card(Some("new"), "New"));
+    data.lock().unwrap().lose_answer = Some("new.vcf".into());
+    assert!(a.sync_with(Answer::None).is_err());
+    fs::rename(a.file("new.vcf"), a.file("a.vcf")).unwrap();
+    let report = a.sync();
+    assert_eq!((report.removed_there.len(), report.sent.len(), report.conflicts.len()), (1, 0, 0));
+    assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (6, 6));
+    assert_eq!((a.text("a.vcf"), a.sync()), (card(Some("new"), "New"), nothing()));
+}

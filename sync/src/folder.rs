@@ -852,6 +852,7 @@ impl Run<'_> {
         // is settled here, before anything is taken for new or for gone.
         self.pair_files(&files);
         self.pair_items(&files, &mut listing)?;
+        self.give_back(&files, &listing)?;
 
         let mut plan: Vec<Step> = Vec::new();
         for (name, known) in &self.state.items {
@@ -1277,6 +1278,34 @@ impl Run<'_> {
         for name in std::mem::take(&mut listing.unsure) {
             let file = self.file_for(&name, None);
             self.problem(file, ProblemReason::NotDelivered, Some(&name));
+        }
+        Ok(())
+    }
+
+    /// An item without a UID keeps a file that has one now: a program may
+    /// have added it. But if the server has a new item with this UID, the
+    /// file is that one's, saved over the first. It was sent from here, and
+    /// this computer never learned that it arrived.
+    fn give_back(&mut self, files: &Files, listing: &Listing) -> Result<()> {
+        let uid = |known: &Known| match files.get(&known.file) {
+            Some(Ok(content)) if known.uid.is_none() && content.hash != known.hash => content.uid().map(str::to_owned),
+            _ => None,
+        };
+        let claimed: HashMap<String, String> = self.state.items.iter().filter_map(|(name, known)| Some((uid(known)?, name.clone()))).collect();
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        let unknown: Vec<String> = listing.there.keys().filter(|name| !self.state.items.contains_key(*name)).cloned().collect();
+        for item in self.peek(&unknown)?.0 {
+            if let Some(name) = item.uid.as_ref().and_then(|uid| claimed.get(uid)) {
+                let free = self.marked_name(name);
+                if let Some(known) = self.state.items.get_mut(name) {
+                    self.files.remove(&known.file);
+                    self.files.add(&free);
+                    known.file = free;
+                }
+            }
+            self.at_hand.extend(item.into_item());
         }
         Ok(())
     }
