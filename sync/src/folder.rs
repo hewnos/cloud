@@ -11,7 +11,8 @@
 //! - Changed on both sides: the server's version stays in the folder and
 //!   this computer's is kept as a copy beside the state file.
 //! - Before many items would be removed: nothing is done, and the caller
-//!   asks the person. What is removed here is kept for some weeks.
+//!   asks the person. What is removed or replaced here is kept for some
+//!   weeks.
 //! - The folder must be the one from the last time, by its mark. Any other
 //!   is never taken for a folder in which things were changed or removed.
 //!
@@ -36,7 +37,7 @@ use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
 use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Taken, beside, hash, hex, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
-use crate::shape::{Shape, loses_lines};
+use crate::shape::Shape;
 
 /// The state is saved after this many items, so that a sync cut short does
 /// not start from nothing.
@@ -49,7 +50,7 @@ const MANY: usize = 50;
 /// Problems kept in the state for `status`.
 const MAX_PROBLEMS: usize = 100;
 
-/// Files removed here stay in a folder beside the state for this long.
+/// Files removed or replaced here stay beside the state for this long.
 const KEEP_REMOVED: u64 = 30 * 24 * 60 * 60;
 /// An item the server says it takes and never has is sent this often, then
 /// once a day.
@@ -358,9 +359,10 @@ pub fn removed_files(state: &Path) -> Result<Vec<RemovedFile>> {
     dated(&beside(state, "removed"))
 }
 
-/// Versions sent from here that the server, or someone else, replaced before
-/// the server was seen to have them. The items themselves are still there.
-/// They too stay for thirty days.
+/// Earlier versions of files that syncs replaced here in the last thirty
+/// days, the latest first. Most were simply out of date; but after the server
+/// was restored from a backup, an edit made here may be nowhere else. To
+/// bring one back, save its contents in the item's file.
 pub fn replaced_files(state: &Path) -> Result<Vec<RemovedFile>> {
     dated(&beside(state, "replaced"))
 }
@@ -419,7 +421,9 @@ pub fn put_back(folder: &Path, state: &Path, removed: &RemovedFile) -> Result<()
         return Err(Error::OtherFolder);
     }
     let name = free_name(folder, &removed.file);
-    place.put(&name, Fill::File(&removed.copy), &[])?;
+    if matches!(place.put(&name, Fill::File(&removed.copy), &[])?, Put::NotAFile) {
+        return Err(Error::Disk(ErrorKind::AlreadyExists));
+    }
     place.settle_down()?;
     fs::remove_file(&removed.copy)?;
     if let Some(group) = removed.copy.parent() {
@@ -446,17 +450,18 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
             // The item may have another file by now, and the file another
             // item.
             let uid = uid_of(&fs::read(&conflict.copy)?);
-            let file = match known.items.values().find(|k| uid.is_some() && k.uid == uid) {
+            let same = known.items.values().filter(|k| uid.is_some() && k.uid == uid);
+            let file = match same.max_by_key(|k| k.file == conflict.file) {
                 Some(item) => item.file.clone(),
                 None => match place.look(&conflict.file) {
-                    Ok(Look::Missing) => conflict.file.clone(),
-                    _ if uid.is_some() && fs::read(folder.join(&conflict.file)).ok().and_then(|d| uid_of(&d)).is_some_and(|u| Some(u) != uid) => free_name(folder, &conflict.file),
+                    // One with a UID and one without are two items as well.
+                    Ok(Look::File { .. }) if uid_of(&fs::read(folder.join(&conflict.file))?) != uid => free_name(folder, &conflict.file),
                     _ => conflict.file.clone(),
                 },
             };
-            // What the last sync left there is on the server.
-            let droppable: Vec<Hash> = known.items.values().filter(|k| k.file == file && k.seen).map(|k| k.hash).collect();
-            place.put(&file, Fill::File(&conflict.copy), &droppable)?
+            // What the last sync left there is no edit.
+            let synced: Vec<Hash> = known.items.values().filter(|k| k.file == file && k.seen).map(|k| k.hash).collect();
+            place.put(&file, Fill::File(&conflict.copy), &synced)?
         }
         Settle::Both => {
             let data = fs::read(&conflict.copy)?;
@@ -493,10 +498,11 @@ pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec
     let _lock = lock(state)?;
     let stopping = beside(state, "stopping");
     let place = Place::new(folder, state, 0);
-    // With a damaged state no file is touched, and no mark.
+    // With a damaged state no file is taken away, and no mark.
     let before = State::load(if state.exists() { state } else { &stopping }, None).ok();
     let ours = before.as_ref().is_some_and(|k| k.is_folder(place.mark().as_ref()));
-    if !keep_files && !ours && before.is_some_and(|k| k.folder.is_some()) {
+    let no_folder_known = before.is_none_or(|k| k.folder.is_none());
+    if !keep_files && !ours && !no_folder_known {
         return Err(Error::OtherFolder);
     }
     match fs::rename(state, &stopping) {
@@ -510,12 +516,16 @@ pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec
     // A damaged state names no files: then all of them stay.
     let (known, asked, unsure) = State::load(&stopping, None).map(|s| (s.items, s.question.map(|q| q.1).unwrap_or_default(), s.left)).unwrap_or_default();
     let extensions: HashSet<String> = known.values().filter_map(|k| Some(Path::new(&k.file).extension()?.to_str()?.to_owned())).chain(["ics".into(), "vcf".into()]).collect();
+    // Files on their way stay hidden otherwise. In another folder they are
+    // not ours.
+    if ours || no_folder_known {
+        let _ = place.recover(&known.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect::<Vec<_>>());
+    }
     if !keep_files {
-        let _ = place.recover(&known.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect::<Vec<_>>(), "ics");
         for (name, known) in &known {
             // The server may have lost it.
             let doubtful = !known.seen || known.decided.is_some() || asked.contains(name) || unsure.contains(name);
-            if doubtful || !matches!(place.take_away(&known.file, &known.hash, true), Ok(Taken::Done)) {
+            if doubtful || !matches!(place.take_away(&known.file, &known.hash), Ok(Taken::Done)) {
                 left.insert(known.file.clone());
             }
         }
@@ -902,7 +912,7 @@ impl Run<'_> {
             other => other?,
         };
         let known: Vec<(&str, Hash, bool)> = self.state.items.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect();
-        self.place.recover(&known, self.extension())?;
+        self.place.recover(&known)?;
         Ok(held)
     }
 
@@ -1263,21 +1273,17 @@ impl Run<'_> {
             // from before. The edit stays and is sent again next time.
             self.problem(file.clone(), ProblemReason::NotDelivered, None);
         } else if current != Some(new) {
-            let mut droppable: Vec<Hash> = known.iter().map(|k| k.hash).collect();
+            let mut synced: Vec<Hash> = known.iter().map(|k| k.hash).collect();
             // Sent from here, but the server was never seen to have it: what
             // it has now may be someone else's, or less than it was given.
             let unseen = known.as_ref().filter(|k| !k.seen);
             let just_sent = self.just_sent.contains_key(&item.name);
-            let (less, other) = match &look {
-                Look::File { data: Some(old), .. } => (Shape::of(old, self.block()).parts > shape.parts, loses_lines(old, &item.data)),
-                _ => (false, true),
-            };
+            let less = matches!(&look, Look::File { data: Some(old), .. } if Shape::of(old, self.block()).parts > shape.parts);
             if unseen.is_some_and(|k| less || k.etag.is_empty() && !just_sent) {
-                droppable.clear();
+                synced.clear();
             }
-            self.place.retire.set(unseen.is_some() && other);
             self.still_here()?;
-            match self.place.put(&file, Fill::Bytes(&item.data), &droppable) {
+            match self.place.put(&file, Fill::Bytes(&item.data), &synced) {
                 Ok(Put::Done) => {}
                 Ok(Put::Kept(copy)) => self.report.conflicts.push(Conflict { file: file.clone(), copy }),
                 Ok(Put::NotAFile) => {
@@ -1406,7 +1412,7 @@ impl Run<'_> {
     fn remove_here(&mut self, name: &str) -> Result<()> {
         let known = self.state.items[name].clone();
         self.still_here()?;
-        match self.place.take_away(&known.file, &known.hash, true) {
+        match self.place.take_away(&known.file, &known.hash) {
             Ok(Taken::Done) => {
                 self.state.here.count += usize::from(known.decided.is_none());
                 self.report.removed_here.push(known.file);

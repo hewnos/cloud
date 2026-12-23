@@ -2422,3 +2422,169 @@ fn r3_starting_programs_meanwhile() {
     });
     assert_eq!(busy, 0, "nothing else was syncing");
 }
+
+// Found by the fourth review.
+
+/// Every text there is, on either side or kept beside the state.
+fn everywhere(a: &Computer, data: &Shared) -> Vec<String> {
+    let replaced = replaced_files(&a.state()).unwrap().iter().map(|r| fs::read_to_string(&r.copy).unwrap()).collect();
+    let there = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+    [a.files().into_values().collect(), a.copies(), a.removed(), replaced, there].concat()
+}
+
+fn card(uid: Option<&str>, name: &str) -> String {
+    format!("BEGIN:VCARD\r\nVERSION:3.0\r\n{}FN:{name}\r\nEND:VCARD\r\n", uid.map_or(String::new(), |u| format!("UID:{u}\r\n")))
+}
+
+fn contacts() -> (Shared, Computer) {
+    let data = Shared::default();
+    let mut a = Computer::new(&serve(&data));
+    a.collection.collection_type = CollectionType::AddressBook;
+    (data, a)
+}
+
+fn on_its_way(a: &Computer) -> bool {
+    fs::read_dir(a.folder()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+}
+
+/// Yesterday's backup of the server is put back after an edit was sent and
+/// seen there, and perhaps a new item too.
+#[test]
+fn r4_an_edit_older_than_the_servers_backup_is_kept() {
+    for with_new in [false, true] {
+        let (data, a, _) = start(10);
+        a.sync();
+        let old = data.lock().unwrap().items.clone();
+        a.write("e0.ics", &event("e0", "an hour of work today"));
+        if with_new {
+            a.write("new.ics", &event("new", "made today"));
+        }
+        a.sync();
+        a.sync();
+        {
+            let mut data = data.lock().unwrap();
+            data.items = old;
+            data.count = 10;
+            data.log.truncate(10);
+        }
+        let result = a.sync_with(Answer::None);
+        assert_eq!(result.is_err(), with_new);
+        if with_new {
+            a.sync_with(Answer::Restore { side: HERE }).unwrap();
+            assert!(a.file("new.ics").exists());
+        }
+        let replaced = replaced_files(&a.state()).unwrap();
+        assert!(replaced.iter().any(|r| r.file == "e0.ics" && fs::read_to_string(&r.copy).unwrap() == event("e0", "an hour of work today")), "{with_new}: {replaced:?}");
+    }
+}
+
+/// A sync stopped while the file of a removed item is on its way out: the
+/// only copy there is.
+fn stopped_while_removing() -> (Shared, Computer) {
+    for n in 1..12 {
+        let (data, a, address) = start(8);
+        a.sync();
+        data.lock().unwrap().delete("e0.ics");
+        assert!(r3_killed(&a, &address, "sync", "rename", n, true));
+        if on_its_way(&a) {
+            return (data, a);
+        }
+    }
+    panic!("never stopped at the right step");
+}
+
+#[test]
+fn r4_a_file_on_its_way_outlives_the_state() {
+    for case in ["nothing", "lost", "another folder", "stop and keep", "damaged and stop", "damaged, stop and keep"] {
+        let (data, a) = stopped_while_removing();
+        match case {
+            "nothing" => drop(a.sync()),
+            "lost" => {
+                fs::remove_file(a.state()).unwrap();
+                a.sync();
+            }
+            "another folder" => {
+                fs::remove_file(a.file(".hewn-sync")).unwrap();
+                assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
+                a.sync_with(Answer::UseThisFolder).unwrap();
+            }
+            "stop and keep" => drop(stop_syncing(&a.folder(), &a.state(), true).unwrap()),
+            _ => {
+                fs::write(a.state(), "{").unwrap();
+                stop_syncing(&a.folder(), &a.state(), case.ends_with("keep")).unwrap();
+            }
+        }
+        assert!(everywhere(&a, &data).contains(&event("e0", "first")), "{case}: the last copy is gone");
+        assert!(!on_its_way(&a), "{case}: hidden, and nobody is told");
+    }
+}
+
+/// Another folder's files on their way are not ours to move.
+#[test]
+fn r4_stopping_leaves_another_folder_alone() {
+    let (_data, a, _) = start(3);
+    a.sync();
+    a.swap("drive", None);
+    a.write(".hewn-sync-00-00-0.tmp", "of another program");
+    stop_syncing(&a.folder(), &a.state(), true).unwrap();
+    assert!(on_its_way(&a));
+}
+
+/// "This computer's version" of a contact whose name on the server belongs
+/// to somebody else.
+#[test]
+fn r4_mine_is_an_item_of_its_own_when_only_one_has_a_uid() {
+    for (here, there) in [(None, Some("z")), (Some("a"), None)] {
+        let (data, a) = contacts();
+        a.sync();
+        a.write("contact.vcf", &card(here, "Anna"));
+        data.lock().unwrap().put("contact.vcf", &card(there, "Zoe"));
+        let conflicts = a.sync().conflicts;
+        for conflict in &conflicts {
+            settle(&a.folder(), &a.state(), conflict, Settle::Mine).unwrap();
+        }
+        a.sync();
+        let mut texts: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+        texts.sort_by_key(|t| t.contains("Zoe"));
+        assert_eq!(texts, [card(here, "Anna"), card(there, "Zoe")], "{conflicts:?}");
+    }
+}
+
+/// Neither has a UID, so nothing tells the two apart. What is replaced is
+/// kept.
+#[test]
+fn r4_mine_without_any_uid_keeps_what_it_replaces() {
+    let (data, a) = contacts();
+    for n in ["a", "b", "c", "d"] {
+        data.lock().unwrap().put(&format!("{n}.vcf"), &card(None, n));
+    }
+    a.sync();
+    a.write("a.vcf", &card(None, "Anna here"));
+    data.lock().unwrap().put("a.vcf", &card(None, "Anna there"));
+    let conflicts = a.sync().conflicts;
+    data.lock().unwrap().delete("a.vcf");
+    a.sync();
+    data.lock().unwrap().put("a.vcf", &card(None, "Zoe"));
+    a.sync();
+    a.sync();
+    settle(&a.folder(), &a.state(), &conflicts[0], Settle::Mine).unwrap();
+    a.sync();
+    let all = everywhere(&a, &data);
+    assert!(all.contains(&card(None, "Zoe")) && all.contains(&card(None, "Anna here")));
+}
+
+/// An empty UID is none: two such items are not the same.
+#[test]
+fn r4_an_empty_uid_is_none() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().put("p.ics", &event("", "funeral"));
+    data.lock().unwrap().put("q.ics", &event("", "dentist"));
+    a.sync();
+    a.write("q.ics", &event("", "dentist, moved"));
+    data.lock().unwrap().put("q.ics", &event("", "dentist, elsewhere"));
+    let conflicts = a.sync().conflicts;
+    settle(&a.folder(), &a.state(), &conflicts[0], Settle::Mine).unwrap();
+    a.sync();
+    let data = data.lock().unwrap();
+    assert_eq!((&data.items["p.ics"].1, &data.items["q.ics"].1), (&event("", "funeral"), &event("", "dentist, moved")));
+}

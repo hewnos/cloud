@@ -2,7 +2,7 @@
 //! The little this library reads inside an item: where its parts begin and
 //! end, and its UID. Everything else is passed on unread.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Shape {
@@ -43,7 +43,10 @@ impl Shape {
                 while let Some(more) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
                     uid.push_str(more[1..].trim_end_matches('\r'));
                 }
-                shape.uids.insert(uid.trim().to_owned());
+                // An empty one says nothing: such items are not the same.
+                if !uid.trim().is_empty() {
+                    shape.uids.insert(uid.trim().to_owned());
+                }
             }
         }
         shape.whole = good && open.is_empty();
@@ -58,21 +61,6 @@ impl Shape {
     pub fn uid(&self) -> Option<&str> {
         self.uids.first().map(String::as_str).filter(|_| self.uids.len() == 1)
     }
-}
-
-/// Whether the new version lacks a line of the old one. The order and where
-/// long lines are folded do not matter: servers change both.
-pub(crate) fn loses_lines(old: &[u8], new: &[u8]) -> bool {
-    let lines = |data: &[u8]| {
-        let text = String::from_utf8_lossy(data).replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "");
-        let mut count: HashMap<String, usize> = HashMap::new();
-        for line in text.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
-            *count.entry(line.to_owned()).or_default() += 1;
-        }
-        count
-    };
-    let new = lines(new);
-    lines(old).iter().any(|(line, n)| new.get(line).is_none_or(|m| m < n))
 }
 
 fn after<'a>(line: &'a str, start: &str) -> Option<&'a str> {
@@ -96,15 +84,9 @@ mod tests {
         assert!(!calendar(&(event("a") + &event("b"))).is_single());
         let folded = calendar("begin:vevent\r\nUID;X=1:lo\r\n ng\r\nend:VEVENT\r\n");
         assert!(folded.whole && folded.uid() == Some("long"));
+        assert_eq!(calendar(&event(" ")).uid(), None);
         let cards = "BEGIN:VCARD\nUID:a\nEND:VCARD\nBEGIN:VCARD\nUID:b\nEND:VCARD\n";
         assert!(Shape::of(cards.as_bytes(), "VCARD").whole && !Shape::of(cards.as_bytes(), "VCARD").is_single());
-    }
-
-    #[test]
-    fn lines_lost() {
-        assert!(!loses_lines(b"A:1\r\nB:lo\r\n ng\r\n", b"B:long\nX:new\nA:1\n"));
-        assert!(loses_lines(b"A:1\nA:1\n", b"A:1\n"));
-        assert!(loses_lines(b"A:1\nB:2\n", b"A:1\nB:3\n"));
     }
 
     #[test]

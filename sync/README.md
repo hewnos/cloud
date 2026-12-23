@@ -34,7 +34,8 @@ What goes where:
 - An item is known by its UID as well as by its name. A renamed file stays the same item, a server may give an item a name of its own, and two different items with one file name stay two.
 - Changed on both sides: the folder gets the server's version, and this computer's is kept as a copy until `settle` is called (this one, the server's, or both).
 - A removal on the server moves the file here to a folder beside the state, where it stays for thirty days (`removed_files`, `put_back`).
-- An item counts as saved only when the server was seen to have it. Until then it is never removed here, and a version that is replaced is kept (`replaced_files`). An item the server says it takes and never has is sent five times, then once a day.
+- Every version that a sync replaces here is kept for thirty days too (`replaced_files`). Nothing is deleted because the server is thought to have it: a server can be restored from a backup and lose it again.
+- An item counts as saved only when the server was seen to have it. Until then it is never removed here. An item the server says it takes and never has is sent five times, then once a day.
 
 What needs an answer first; until then nothing is done:
 
@@ -67,7 +68,20 @@ Not there yet: files and photos, making or renaming calendars, and a push from t
 - Read `conflicts`, not only the report: after an error there is no report.
 - `AlreadyRunning`: try again a little later.
 - One state path for each collection, outside the folder, and never used again for another.
-- Call `stop_syncing` when an account is removed; do not just delete the state.
+- Call `stop_syncing` when an account is removed; do not just delete the state. Without `keep_files` it also removes the folder itself when nothing is left in it.
+- Show `replaced_files` too, as earlier versions and not as a warning: most are simply out of date. After a server was restored from a backup, an edit made here may be only there.
+- `Error::State`: the state is damaged. It must be deleted to go on, and the sync then starts anew without a question. Items removed elsewhere meanwhile come back, on the server and on every computer. Tell the person.
+- After `Answer::UseThisFolder`, edits not sent yet are in the conflicts, and items whose removal was not sent yet come back.
+- A server with a new address is another collection: `stop_syncing`, a new state path, and then the answer to `FolderTaken`.
+- After a long time away one ordinary removal can bring the question, when the server has forgotten the token.
+
+About the folder, for people and for programs that work in it:
+
+- Moving a file away removes its item for everybody. So does moving it into a folder inside the folder, giving it another ending, or starting its name with a dot.
+- When watching the folder for changes, ignore names that start with `.hewn-sync`.
+- Files are exchanged for new ones, not written over: open a file again after a sync. Files from the server can be read by the person only.
+- To save a file, write the whole of it under another ending and rename it.
+- A newer version of an invitation has the UID of the first. Saved beside it, it is refused by most servers (`status` in the problems); it has to replace the first file.
 
 ## Tests
 
