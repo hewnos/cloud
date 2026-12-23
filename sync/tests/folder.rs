@@ -67,6 +67,12 @@ struct Data {
     /// every change changes a line of the item and gives no tag.
     stamps: bool,
     requests: u32,
+    /// Leaves these out when asked for single items, without an error.
+    omits: Vec<String>,
+    /// Takes the UID out of what it saves, and gives a tag.
+    drops_uids: bool,
+    /// Gives every saved item a UID of its own, and gives a tag.
+    changes_uids: bool,
     /// Answers 500 to every request for single items.
     no_items: bool,
     /// Lists nothing any more, but has it.
@@ -202,7 +208,7 @@ fn one(stream: TcpStream, data: &mut Data) {
             let names: Vec<String> = body.split("<d:href>/cal/").skip(1).map(|p| decode(p.split('<').next().unwrap())).collect();
             let spoiled = data.poison.as_ref().is_some_and(|p| names.contains(p)) || data.poisons.iter().any(|p| names.contains(p));
             let names = names.into_iter();
-            if spoiled || data.no_items { (500, String::new(), String::new()) } else { list(names.filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
+            if spoiled || data.no_items { (500, String::new(), String::new()) } else { list(names.filter(|n| !data.omits.contains(n)).filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
         }
         "PROPFIND" => {
             let mut all: String = data.items.iter().take(data.list_only.unwrap_or(usize::MAX)).map(|(n, i)| entry(n, i.0, None)).collect();
@@ -230,6 +236,12 @@ fn one(stream: TcpStream, data: &mut Data) {
             let n = data.count;
             data.put(&name, &body.replace("DTSTAMP:2026", &format!("DTSTAMP:{}", 3000 + n)));
             (201, String::new(), String::new())
+        }
+        "PUT" if data.drops_uids || data.changes_uids => {
+            let uid = if data.changes_uids { format!("UID:own{}\r\n", data.count) } else { String::new() };
+            let text: String = body.split_inclusive('\n').map(|l| if l.starts_with("UID:") { uid.clone() } else { l.to_owned() }).collect();
+            data.put(&name, &text);
+            (201, format!("ETag: \"{}\"\r\n", data.count), String::new())
         }
         "PUT" if data.swallows => (201, String::new(), String::new()),
         "PUT" if data.keeps_first => {
@@ -3641,8 +3653,8 @@ fn r5_several_others_in_a_known_file() {
     assert_eq!((report.removed_there.len(), data.lock().unwrap().items.len()), (0, 5));
 }
 
-/// A server that gives a new item another UID under the same name: it is not
-/// sent again. It may be somebody else's as well, so ours is a conflict.
+/// A server that gives a new item another UID under the same name: it is
+/// the same item, and is not sent again.
 #[test]
 fn r5_a_new_uid_for_an_item_just_sent() {
     let (data, a, _) = start(5);
@@ -3652,8 +3664,7 @@ fn r5_a_new_uid_for_an_item_just_sent() {
     data.lock().unwrap().put("lunch.ics", &event("the server's own", "x"));
     a.sync();
     assert_eq!((data.lock().unwrap().items.len(), a.files().len(), a.text("lunch.ics")), (6, 6, event("the server's own", "x")));
-    assert_eq!(a.copies(), [event("lunch", "x")]);
-    assert_eq!(a.sync(), nothing());
+    assert_eq!((a.copies().len(), a.sync()), (0, nothing()));
 }
 
 /// What was written here is marked, so that it goes after the server's when
@@ -3911,4 +3922,385 @@ fn r6_anna_comes_back_beside_zoe() {
     let there = on_the_server(&data);
     assert_eq!((there.len(), &there["anna"], &there["zoe"]), (2, &card(Some("anna"), "Anna"), &card(Some("zoe"), "Zoe")));
     assert_eq!((a.files().len(), a.sync()), (2, nothing()));
+}
+
+// Found by the seventh review.
+
+fn no_uid(text: &str) -> String { text.split_inclusive('\n').filter(|l| !l.starts_with("UID:")).collect() }
+
+/// The server saves without the UID and gives a tag. A contact is edited on
+/// both sides: is it one contact afterwards?
+#[test]
+fn r7_a_server_that_drops_uids_edited_on_both_sides() {
+    let (data, a) = contacts();
+    data.lock().unwrap().drops_uids = true;
+    for i in 0..6 { a.write(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), &format!("c{i}"))); }
+    a.sync(); a.sync(); assert_eq!(a.sync(), nothing());
+    println!("{:?}\n{:?}", a.files().values().map(|t| short(t)).collect::<Vec<_>>(), there(&data));
+    for round in 0..4 {
+        let now = a.text("c0.vcf");
+        a.write("c0.vcf", &now.replace("END:", &format!("NOTE:mine {round}\r\nEND:")));
+        let old = data.lock().unwrap().items["c0.vcf"].1.clone();
+        data.lock().unwrap().put("c0.vcf", &old.replace("END:", &format!("TEL:{round}\r\nEND:")));
+        let r = a.sync();
+        println!("{round}: {r:?}\n   there {:?}\n   conflicts {}", there(&data), a.copies().len());
+        a.sync();
+    }
+    assert_eq!(data.lock().unwrap().items.len(), 6, "one contact became several on the server");
+}
+
+/// The server drops the UID of a known contact once, with an edit waiting.
+#[test]
+fn r7_a_uid_dropped_with_an_edit_waiting() {
+    let (data, a, _) = start(8);
+    a.sync(); a.sync();
+    data.lock().unwrap().put("e0.ics", &no_uid(&event("e0", "first")));
+    a.write("e0.ics", &event("e0", "mine"));
+    println!("{:?}\n{:?}\n{:?}", a.sync(), a.files().keys(), there(&data));
+    println!("{:?}", a.sync());
+    assert!(has(&everywhere(&a, &data), &event("e0", "mine")));
+    assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (8, 8), "doubled");
+}
+
+/// All UIDs dropped at once, and nothing else: they are the same items.
+#[test]
+fn r7_all_uids_dropped_is_no_question() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    let all = data.lock().unwrap().items.clone();
+    for (n, i) in &all {
+        data.lock().unwrap().put(n, &no_uid(&i.1));
+    }
+    let report = a.sync();
+    assert_eq!((report.received.len(), report.removed_here.len(), report.conflicts.len()), (10, 0, 0));
+    assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (10, 10));
+    assert_eq!(a.sync(), nothing());
+}
+
+/// One UID dropped a day, for as long as it takes; then they come back.
+#[test]
+fn r7_uids_dropped_and_back_again() {
+    let (data, a, _) = start(12);
+    a.sync(); a.sync();
+    for round in 0..3 {
+        for i in 0..12 {
+            let n = format!("e{i}.ics");
+            data.lock().unwrap().put(&n, &no_uid(&event(&format!("e{i}"), &format!("r{round}"))));
+            a.try_sync(true).unwrap();
+            data.lock().unwrap().put(&n, &event(&format!("e{i}"), &format!("r{round}")));
+            a.try_sync(true).unwrap();
+        }
+    }
+    assert_eq!((a.files().len(), data.lock().unwrap().items.len(), a.copies().len()), (12, 12, 0));
+    assert_eq!(a.files().into_values().collect::<Vec<_>>().len(), 12);
+    assert_eq!(a.sync(), nothing());
+}
+
+/// A server that gives each new item a UID of its own, and a tag with it
+/// (as DavMail may, from memory). Every new item is a conflict; the person
+/// says "mine" each time.
+#[test]
+fn r7_a_server_that_changes_uids_and_mine() {
+    let (data, a, _) = start(5);
+    a.sync();
+    data.lock().unwrap().changes_uids = true;
+    a.write("lunch.ics", &event("lunch", "x"));
+    a.sync();
+    for round in 0..4 {
+        // Its lists have other tags than its answers.
+        let new: Vec<(String, String)> = data.lock().unwrap().items.iter().filter(|(_, i)| i.1.contains("UID:own")).map(|(n, i)| (n.clone(), i.1.clone())).collect();
+        for (n, t) in new { data.lock().unwrap().put(&n, &t); }
+        let r = a.sync();
+        println!("{round}: {} conflicts, {} there, {} here", a.copies().len(), data.lock().unwrap().items.len(), a.files().len());
+        let Some(c) = r.conflicts.first() else { continue };
+        settle(&a.folder(), &a.state(), c, Settle::Mine).unwrap();
+        a.sync();
+    }
+    assert_eq!(data.lock().unwrap().items.len(), 6, "one appointment became several on the server");
+}
+
+/// The same server: ten new items made here, and nobody else in the world.
+#[test]
+fn r7_a_server_that_changes_uids_is_quiet() {
+    for drops in [false, true] {
+        let (data, a, _) = start(5);
+        a.sync();
+        if drops { data.lock().unwrap().drops_uids = true; } else { data.lock().unwrap().changes_uids = true; }
+        for i in 0..10 { a.write(&format!("n{i}.ics"), &event(&format!("n{i}"), "x")); }
+        a.sync();
+        // A tag of its own, as when it is touched there.
+        for i in 0..10 { let mut d = data.lock().unwrap(); let t = d.items[&format!("n{i}.ics")].1.clone(); d.put(&format!("n{i}.ics"), &t); }
+        let r = a.sync();
+        println!("drops {drops}: conflicts {} files {} there {}", r.conflicts.len(), a.files().len(), data.lock().unwrap().items.len());
+        assert_eq!((a.files().len(), data.lock().unwrap().items.len(), a.copies().len()), (15, 15, 0));
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// A tag used twice; the server lists the item but leaves it out of the
+/// answer instead of failing.
+#[test]
+fn r7_a_tag_used_twice_and_left_out() {
+    let (data, a, _) = start(10);
+    a.sync();
+    let old = data.lock().unwrap().items.clone();
+    a.write("e0.ics", &event("e0", "mine, yesterday"));
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); d.items = old; d.count = 10; d.log.truncate(10); d.put("e0.ics", &event("e0", "somebody else's work")); }
+    a.sync();
+    data.lock().unwrap().omits = vec!["e0.ics".into()];
+    a.write("e0.ics", &event("e0", "mine, today"));
+    println!("{:?}", a.sync());
+    assert!(has(&everywhere(&a, &data), &event("e0", "somebody else's work")), "overwritten on the server without a copy");
+}
+/// The same with a removal.
+#[test]
+fn r7_a_tag_used_twice_and_left_out_removing() {
+    let (data, a, _) = start(10);
+    a.sync();
+    let old = data.lock().unwrap().items.clone();
+    a.write("e0.ics", &event("e0", "mine, yesterday"));
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); d.items = old; d.count = 10; d.log.truncate(10); d.put("e0.ics", &event("e0", "somebody else's work")); }
+    a.sync();
+    data.lock().unwrap().omits = vec!["e0.ics".into()];
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    println!("{:?}", a.sync());
+    assert!(has(&everywhere(&a, &data), &event("e0", "somebody else's work")), "removed on the server without a copy");
+}
+
+/// Ten items the server fails to give out are edited here. Does the
+/// eleventh, a good one, ever get there?
+#[test]
+fn r7_ten_unreadable_edits_hold_up_the_others() {
+    let (data, a, _) = start(80);
+    a.sync(); a.sync();
+    let mut names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    names.sort();
+    data.lock().unwrap().poisons = names[..10].to_vec();
+    for n in names[..10].iter().chain([&names[70]]) { let t = a.text(n); a.write(n, &t.replace("first", "mine")); }
+    for _ in 0..6 { println!("{:?}", a.try_sync(false).map(|r| (r.sent, r.problems.len()))); }
+    println!("status {:?}", a.status().last_error);
+    assert!(data.lock().unwrap().items[&names[70]].1.contains("mine"), "a good item's edit never goes out");
+}
+
+/// The server has an item it cannot give out. The person removes it here,
+/// or writes it anew: that waits for a week and then happens.
+#[test]
+fn r7_a_broken_item_goes_after_a_week() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().poisons = vec!["e0.ics".into(), "e1.ics".into()];
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    a.write("e1.ics", &event("e1", "mended"));
+    let as_before = |data: &Shared| data.lock().unwrap().items.contains_key("e0.ics") && !data.lock().unwrap().items["e1.ics"].1.contains("mended");
+    let wait = |days: u64| a.change_state(|state| {
+        for since in state["unread"].as_object_mut().unwrap().values_mut() {
+            *since = (since.as_u64().unwrap() - days * 86_400).into();
+        }
+    });
+    for _ in 0..6 {
+        assert_eq!(a.sync().problems.len(), 2);
+        assert!(as_before(&data));
+        wait(1);
+    }
+    wait(2);
+    a.sync();
+    assert!(!data.lock().unwrap().items.contains_key("e0.ics") && data.lock().unwrap().items["e1.ics"].1.contains("mended"));
+    data.lock().unwrap().poisons.clear();
+    a.sync();
+    assert_eq!((a.files().len(), a.sync()), (9, nothing()));
+}
+
+/// Half an item under a new name, its UID cut to another item's, while that
+/// one is gone.
+#[test]
+fn r7_half_an_item_with_a_cut_uid_under_a_new_name() {
+    let (data, a, _) = start(8);
+    a.sync(); a.sync();
+    let whole = event("e12", "new");
+    { let mut d = data.lock().unwrap(); d.delete("e1.ics"); d.put("x.ics", &whole[..whole.find("UID:e1").unwrap() + 6]); }
+    println!("{:?} {:?}", a.sync(), a.files().keys());
+    data.lock().unwrap().put("x.ics", &whole);
+    println!("{:?} {:?}", a.sync(), a.files().keys());
+    let mut titles: Vec<String> = a.files().into_values().collect(); titles.sort();
+    let mut theirs: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect(); theirs.sort();
+    assert_eq!(titles, theirs);
+    assert!(has(&a.removed(), &event("e1", "first")));
+    assert_eq!(a.sync(), nothing());
+}
+
+/// Half of somebody else's item in a known one's place, then all of it; and
+/// the same with an edit waiting here.
+#[test]
+fn r7_half_of_anothers_and_then_the_whole() {
+    for edit in [false, true] {
+        let (data, a, _) = start(8);
+        a.sync(); a.sync();
+        let whole = event("zoe", "hers");
+        data.lock().unwrap().put("e0.ics", &whole[..whole.len() - 20]);
+        if edit { a.write("e0.ics", &event("e0", "mine")); }
+        for _ in 0..2 { println!("{:?}", a.sync()); }
+        assert!(a.file("e0.ics").exists());
+        data.lock().unwrap().put("e0.ics", &whole);
+        println!("{:?}", a.sync());
+        let mut mine: Vec<String> = a.files().into_values().collect(); mine.sort();
+        let mut theirs: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect(); theirs.sort();
+        assert_eq!(mine, theirs);
+        assert!(has(&everywhere(&a, &data), &if edit { event("e0", "mine") } else { event("e0", "first") }));
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// A half file here (being written), while the server drops the UID or puts
+/// another item there.
+#[test]
+fn r7_a_half_file_here_and_another_item_there() {
+    for uid in [None, Some("zoe")] {
+        let (data, a, _) = start(8);
+        a.sync(); a.sync();
+        let edit = event("e0", "an hour of work");
+        a.write("e0.ics", &edit[..edit.len() - 30]);
+        data.lock().unwrap().put("e0.ics", &uid.map_or_else(|| no_uid(&event("e0", "x")), |u| event(u, "x")));
+        println!("{:?} {:?}", a.sync(), a.files().keys());
+        assert!(everywhere(&a, &data).iter().any(|t| *t == edit[..edit.len() - 30]), "the half file went");
+        a.write("e0.ics", &edit);
+        a.sync();
+        assert!(has(&everywhere(&a, &data), &edit));
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// Killed at each step where a file moves, on a disk without the newer calls
+/// and with them. Nothing is hidden or doubled afterwards, also when the
+/// person saved the file again before the next sync.
+#[test]
+#[ignore = "takes minutes and needs strace"]
+fn r7_kills_around_a_file_moved_out() {
+    let mut bad = Vec::new();
+    for exchange in [false, true] {
+        for syscall in ["rename", "link", "unlink", "renameat2"] {
+            if !exchange && syscall == "renameat2" || exchange && syscall == "link" { continue; }
+            for (remove, save) in [(true, false), (true, true), (false, false), (false, true)] {
+                for n in 1..12 {
+                    let (data, a, address) = start(8);
+                    a.sync(); a.sync();
+                    if remove { data.lock().unwrap().delete("e0.ics"); } else { data.lock().unwrap().put("e0.ics", &event("e0", "theirs")); }
+                    let killed = r3_killed(&a, &address, "sync", syscall, n, exchange);
+                    // Saved over the first version itself, it is the person who replaced it.
+                    let by_person = save && fs::read_to_string(a.file("e0.ics")).is_ok_and(|t| t == event("e0", "first"));
+                    if save { fs::write(a.base.join("n"), event("e0", "saved after")).unwrap(); fs::rename(a.base.join("n"), a.file("e0.ics")).unwrap(); }
+                    let at = format!("exchange {exchange} {syscall} {n} remove {remove} save {save}");
+                    for _ in 0..3 { if let Err(e) = a.sync_with(Answer::None) { bad.push(format!("{at}: {e:?}")); } }
+                    let all = everywhere(&a, &data);
+                    if !by_person && !has(&all, &event("e0", "first")) { bad.push(format!("{at}: the first version is nowhere")); }
+                    if save && !has(&all, &event("e0", "saved after")) { bad.push(format!("{at}: the edit is nowhere")); }
+                    let hidden = fs::read_dir(a.folder()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".hewn-sync-")).count();
+                    if hidden > 0 { bad.push(format!("{at}: {hidden} hidden")); }
+                    let mut mine: Vec<String> = a.files().into_values().collect(); mine.sort();
+                    let mut theirs: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect(); theirs.sort();
+                    if mine != theirs { bad.push(format!("{at}: the sides differ")); }
+                    if a.sync() != nothing() { bad.push(format!("{at}: not quiet")); }
+                    if !killed { println!("{at}: end"); break; }
+                }
+            }
+        }
+    }
+    for b in &bad { println!("BAD {b}"); }
+    assert!(bad.is_empty());
+}
+
+/// As `r6_a_tag_used_twice_and_not_readable`, for a removal: what no test of
+/// the change tries.
+#[test]
+fn r7_a_tag_used_twice_and_not_readable_removing() {
+    let (data, a, _) = start(10);
+    a.sync();
+    let old = data.lock().unwrap().items.clone();
+    a.write("e0.ics", &event("e0", "mine, yesterday"));
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); d.items = old; d.count = 10; d.log.truncate(10); d.put("e0.ics", &event("e0", "somebody else's work")); }
+    a.sync();
+    data.lock().unwrap().poison = Some("e0.ics".into());
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    println!("{:?}", a.sync());
+    assert!(has(&everywhere(&a, &data), &event("e0", "somebody else's work")), "removed on the server without a copy");
+}
+
+/// The server fails over ten items with an edit here: the run says so, and
+/// the others have their turn at the next one.
+#[test]
+fn r7_ten_unreadable_edits_are_said() {
+    let (data, a, _) = start(30);
+    a.sync();
+    a.sync();
+    let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    data.lock().unwrap().poisons = names[..10].to_vec();
+    names.iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mine")));
+    assert!(a.sync_with(Answer::None).is_err());
+    assert!(a.status().last_error.is_some());
+    let _ = a.sync_with(Answer::None);
+    let mine = |data: &Shared| data.lock().unwrap().items.values().filter(|i| i.1.contains("mine")).count();
+    assert_eq!(mine(&data), 20);
+    data.lock().unwrap().poisons.clear();
+    a.sync();
+    assert_eq!((mine(&data), a.sync()), (30, nothing()));
+}
+
+/// Several items in one, on the server: that shows nothing about whose the
+/// name is.
+#[test]
+fn r7_two_items_in_one_on_the_server() {
+    let (data, a) = contacts();
+    for i in 0..5 {
+        data.lock().unwrap().put(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), "x"));
+    }
+    a.sync();
+    a.sync();
+    data.lock().unwrap().put("c0.vcf", &(card(Some("one"), "one") + &card(Some("two"), "two")));
+    let report = a.sync();
+    assert_eq!((report.removed_here.len(), a.files().len()), (0, 5));
+}
+
+/// After ten failures the rest is not asked for: so nobody knows what the
+/// server has there, and it is left alone.
+#[test]
+fn r7_what_was_not_asked_for_is_not_replaced() {
+    let (data, a, _) = start(20);
+    a.sync();
+    a.sync();
+    let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    data.lock().unwrap().poisons = names[..10].to_vec();
+    // The tag is the known one, the contents are not.
+    let tag = data.lock().unwrap().items[&names[10]].0;
+    data.lock().unwrap().items.insert(names[10].clone(), (tag, event("theirs", "somebody else's")));
+    names[..11].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mine")));
+    assert!(a.sync_with(Answer::None).is_err());
+    assert!(everywhere(&a, &data).contains(&event("theirs", "somebody else's")));
+    let _ = a.sync_with(Answer::None);
+    assert!(everywhere(&a, &data).contains(&event("theirs", "somebody else's")) && data.lock().unwrap().items[&names[10]].1.contains("mine"));
+}
+
+/// More broken items than are asked for in one run: the week goes on for
+/// those that did not have their turn.
+#[test]
+fn r7_many_broken_items_go_after_a_week() {
+    let (data, a, _) = start(20);
+    a.sync();
+    a.sync();
+    let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    data.lock().unwrap().poisons = names[..14].to_vec();
+    names[..14].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mended")));
+    for _ in 0..9 {
+        let _ = a.sync_with(Answer::None);
+        a.change_state(|state| {
+            for since in state["unread"].as_object_mut().unwrap().values_mut() {
+                *since = (since.as_u64().unwrap() - 86_400).into();
+            }
+        });
+    }
+    let mended = data.lock().unwrap().items.values().filter(|i| i.1.contains("mended")).count();
+    assert_eq!(mended, 14);
 }
