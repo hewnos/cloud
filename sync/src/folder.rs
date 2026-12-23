@@ -309,7 +309,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), received: 0, counted: false, unread: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -752,6 +752,8 @@ struct Run<'a> {
     at_hand: HashMap<String, Item>,
     /// What the server has where this run will write or remove.
     theirs: HashMap<String, Peek>,
+    /// Those of them the server could not give out.
+    unreadable: HashSet<String>,
     /// Bytes received in this run.
     received: u64,
     /// This run changed something and has noted it; see `count_on`.
@@ -855,7 +857,9 @@ impl Run<'_> {
         let removals = rest.split_off(removals);
         if !self.collection.read_only {
             let over: Vec<String> = rest.iter().chain(&removals).filter(|(_, there, here)| *there == There::Same && *here != Here::Same).map(|(name, _, _)| name.clone()).collect();
-            self.theirs = self.peek(&over)?.into_iter().map(|item| (item.name.clone(), item)).collect();
+            let (theirs, unread) = self.peek(&over)?;
+            self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
+            self.unreadable = unread;
         }
         for (name, there, here) in rest {
             match (there, here) {
@@ -1113,13 +1117,15 @@ impl Run<'_> {
         // First those that are known: they may show that others are gone.
         let known: Vec<String> = items.keys().filter(changed).cloned().collect();
         let mut new = Vec::new();
-        for item in self.peek(&known)? {
+        for item in self.peek(&known)?.0 {
             let Some(known) = self.state.items.get_mut(&item.name) else { continue };
+            // Half an item shows nothing about whose the name is, and one
+            // just sent may have got another UID there: `keep` sees to both.
             // An edit that did not arrive is for `keep`, if it is still here.
             if known.is_still(&item) && (item.hash == known.hash || !files.contains_key(&known.file)) {
                 known.found(&item);
                 listing.there.remove(&item.name);
-            } else if known.seen && known.uid.is_some() && item.uid.is_some() && known.uid != item.uid {
+            } else if known.seen && item.whole && known.uid.is_some() && known.uid != item.uid {
                 gone.push(item.name.clone());
                 new.push(item);
             } else {
@@ -1127,7 +1133,7 @@ impl Run<'_> {
             }
         }
         let unknown: Vec<String> = listing.there.keys().filter(|name| !gone.is_empty() && !self.state.items.contains_key(*name)).cloned().collect();
-        let read = self.peek(&unknown)?;
+        let (read, _) = self.peek(&unknown)?;
         self.unread = unknown.len() > read.len();
         new.extend(read);
 
@@ -1167,42 +1173,52 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Reads items without keeping them. Those that cannot be read are left
-    /// out; `receive` says why. The contents come along as long as they are
+    /// Reads items without keeping them. With them come the names of those
+    /// that could not be read; `receive` says why. The contents come along as long as they are
     /// not too much for the memory.
-    fn peek(&self, names: &[String]) -> Result<Vec<Peek>> {
-        let mut found = Vec::new();
+    fn peek(&self, names: &[String]) -> Result<(Vec<Peek>, HashSet<String>)> {
+        let (mut found, mut failed) = (Vec::new(), HashSet::new());
         let mut room = 32_usize << 20;
         let mut add = |items: Vec<Item>| {
             for i in items {
                 let left = room.checked_sub(i.data.len());
                 room = left.unwrap_or(room);
-                found.push(Peek { hash: hash(&i.data), uid: Shape::of(&i.data, self.block()).uid().map(str::to_owned), etag: i.etag.unwrap_or_default(), name: i.name, data: left.map(|_| i.data) });
+                let shape = Shape::of(&i.data, self.block());
+                found.push(Peek { hash: hash(&i.data), whole: shape.whole && shape.is_single(), uid: shape.uid().map(str::to_owned), etag: i.etag.unwrap_or_default(), name: i.name, data: left.map(|_| i.data) });
             }
         };
         let mut failures = 0;
         for part in names.chunks(SAVE_EVERY) {
+            if failures >= FAILURES {
+                failed.extend(part.iter().cloned());
+                continue;
+            }
             match self.client.read(self.collection, part) {
                 Ok(items) => add(items),
                 Err(e) if !about_one_item(&e) => return Err(e),
                 Err(_) => {
                     for name in part {
+                        // Not about the items any more.
+                        if failures >= FAILURES {
+                            failed.insert(name.clone());
+                            continue;
+                        }
                         match self.client.read(self.collection, std::slice::from_ref(name)) {
                             Ok(items) => {
                                 add(items);
                                 failures = 0;
                             }
-                            Err(e) if about_one_item(&e) => failures += usize::from(e != Error::TooLarge),
+                            Err(e) if about_one_item(&e) => {
+                                failed.insert(name.clone());
+                                failures += usize::from(e != Error::TooLarge);
+                            }
                             Err(e) => return Err(e),
-                        }
-                        if failures >= FAILURES {
-                            return Ok(found);
                         }
                     }
                 }
             }
         }
-        Ok(found)
+        Ok((found, failed))
     }
 
     fn block(&self) -> &'static str {
@@ -1484,7 +1500,10 @@ impl Run<'_> {
             let unseen = known.as_ref().filter(|k| !k.seen);
             let just_sent = self.just_sent.contains(&item.name);
             let less = matches!(&look, Look::File { data: Some(old), .. } if Shape::of(old, self.block()).parts > shape.parts);
-            if unseen.is_some_and(|k| less || k.etag.is_empty() && !just_sent) {
+            // Perhaps somebody else's, or the server gave it another UID:
+            // they look the same, so both stay.
+            let another = |k: &Known| k.uid.is_some() && k.uid != row.uid;
+            if unseen.is_some_and(|k| less || !just_sent && (k.etag.is_empty() || another(k))) {
                 synced.clear();
             }
             self.still_here()?;
@@ -1537,6 +1556,11 @@ impl Run<'_> {
         }
         if !anew && known.etag.is_empty() && !self.collection.read_only {
             self.problem(known.file, ProblemReason::NoVersions, None);
+            return Ok(());
+        }
+        // Nobody knows what would be replaced: the next time.
+        if !anew && self.unreadable.contains(name) {
+            self.problem(known.file, ProblemReason::NotDelivered, None);
             return Ok(());
         }
         // It may be among those the server has and does not give out now,
@@ -1686,6 +1710,10 @@ impl Run<'_> {
             self.problem(known.file, ProblemReason::ChangedMeanwhile, None);
             return Ok(());
         }
+        if self.unreadable.contains(name) {
+            self.problem(known.file, ProblemReason::NotDelivered, None);
+            return Ok(());
+        }
         self.still_here()?;
         self.keep_theirs(name, &known)?;
         match self.client.remove(self.collection, name, &known.etag) {
@@ -1718,7 +1746,8 @@ impl Run<'_> {
     /// `left`: the item, when it is about a change on the server that is
     /// still to be dealt with.
     fn problem(&mut self, file: String, reason: ProblemReason, left: Option<&str>) {
-        self.left.extend(left.map(str::to_owned));
+        // The server knows nothing of a name that is lost.
+        self.left.extend(left.filter(|name| !is_lost(name)).map(str::to_owned));
         self.report.problems.push(Problem { file, reason });
     }
 
@@ -1851,6 +1880,8 @@ struct Peek {
     name: String,
     etag: String,
     uid: Option<String>,
+    /// One complete item.
+    whole: bool,
     hash: Hash,
     data: Option<Vec<u8>>,
 }

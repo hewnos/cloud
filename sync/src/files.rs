@@ -95,7 +95,8 @@ pub(crate) struct Place {
     pub max: usize,
     /// Changed since the last `settle_down`.
     changed: Cell<bool>,
-    /// How many files, and how many bytes, are kept beside the state.
+    /// How many files, and how many bytes, are kept beside the state: half
+    /// of it for removed files, half for replaced ones.
     most: (usize, u64),
     /// Whether to try exchanging two files; tests turn it off.
     exchange: bool,
@@ -196,7 +197,7 @@ impl Place {
                     // out of the way first. If all stops between the two,
                     // `recover` puts it back.
                     let aside = self.moving(&new, file)?;
-                    match rename_new(target, &aside) {
+                    match move_out(target, &aside) {
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         other => other?,
                     }
@@ -238,7 +239,7 @@ impl Place {
             Ok(_) => {}
         }
         let moving = self.moving(known, file)?;
-        rename_new(&target, &moving)?;
+        move_out(&target, &moving)?;
         self.changed.set(true);
         let edited = match look(&moving, 0) {
             Ok(Look::File { hash, .. }) if hash == *known => {
@@ -286,8 +287,9 @@ impl Place {
             }
             // Cut off between a second name and the end of the first: the
             // file is in its place as well.
-            let inode = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino())).ok();
-            if names.iter().any(|n| !n.starts_with('.') && name_mark(n) == its_file && inode(&self.folder.join(n)) == inode(&path)) {
+            let inode = |path: &Path| path.symlink_metadata().ok().filter(|m| m.nlink() > 1).map(|m| (m.dev(), m.ino()));
+            let its = inode(&path);
+            if its.is_some() && names.iter().any(|n| !n.starts_with('.') && name_mark(n) == its_file && inode(&self.folder.join(n)) == its) {
                 fs::remove_file(&path)?;
                 self.changed.set(true);
                 continue;
@@ -385,20 +387,22 @@ impl Place {
     }
 
     /// Holds what is kept beside the state within its limits: of each file
-    /// the ten latest versions that came from the server, and so much of all
-    /// together. The oldest go first; those written on this computer go after
-    /// the server's, and removed files last. Whether any went for the second
-    /// reason.
+    /// the ten latest versions that came from the server, and so much of
+    /// removed and of replaced files, each by itself: many of one must not
+    /// push out the other. The oldest go first, and those written on this
+    /// computer after the server's. Whether any went for the second reason.
     pub fn trim(&self) -> bool {
+        // Both, whatever the first says.
+        self.trim_one(&self.removed, usize::MAX) | self.trim_one(&self.replaced, 10)
+    }
+
+    fn trim_one(&self, base: &Path, versions: usize) -> bool {
         let mut all = Vec::new();
-        for (base, removed) in [(&self.replaced, false), (&self.removed, true)] {
-            for group in fs::read_dir(base).into_iter().flatten().flatten() {
-                let name = group.file_name().to_string_lossy().into_owned();
-                let Some(at) = removed_at(&name) else { continue };
-                let rank = if removed { 2 } else { u8::from(name.ends_with(MINE)) };
-                for file in fs::read_dir(group.path()).into_iter().flatten().flatten() {
-                    all.push((rank, at, file.metadata().map_or(0, |m| m.len()), file.file_name(), file.path()));
-                }
+        for group in fs::read_dir(base).into_iter().flatten().flatten() {
+            let name = group.file_name().to_string_lossy().into_owned();
+            let Some(at) = removed_at(&name) else { continue };
+            for file in fs::read_dir(group.path()).into_iter().flatten().flatten() {
+                all.push((name.ends_with(MINE), at, file.metadata().map_or(0, |m| m.len()), file.file_name(), file.path()));
             }
         }
         all.sort();
@@ -408,10 +412,10 @@ impl Place {
         };
         let mut of_one: HashMap<OsString, usize> = HashMap::new();
         let mut kept = Vec::new();
-        for (rank, _, size, file, path) in all.into_iter().rev() {
+        for (mine, _, size, file, path) in all.into_iter().rev() {
             let count = of_one.entry(file).or_default();
-            *count += usize::from(rank == 0);
-            if *count > 10 && rank == 0 {
+            *count += usize::from(!mine);
+            if *count > versions && !mine {
                 drop(&path);
             } else {
                 kept.push((size, path));
@@ -419,7 +423,7 @@ impl Place {
         }
         let (mut files, mut bytes) = (kept.len(), kept.iter().map(|k| k.0).sum::<u64>());
         let mut any = false;
-        while files > self.most.0 || bytes > self.most.1 {
+        while files > self.most.0 / 2 || bytes > self.most.1 / 2 {
             let Some((size, path)) = kept.pop() else { break };
             drop(&path);
             (files, bytes, any) = (files - 1, bytes - size, true);
@@ -558,11 +562,22 @@ fn look(path: &Path, max: usize) -> io::Result<Look> {
     }
 }
 
+/// Moves a person's file to a hidden name of ours, which nobody else makes
+/// (see `moving`). Never by a second name: a file saved over the first in
+/// that moment would be removed with it.
+fn move_out(from: &Path, to: &Path) -> io::Result<()> {
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => fs::rename(from, to),
+        other => Ok(other?),
+    }
+}
+
 /// `rename_new` for disks that cannot do it in one step.
 fn link_new(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
-        // Never both names: neither would be the one that counts.
-        Ok(()) => fs::remove_file(from).inspect_err(|_| drop(fs::remove_file(to))),
+        // If this fails there are two names, which `recover` sees. The new
+        // one may be somebody's newer file by now: leave it.
+        Ok(()) => fs::remove_file(from),
         Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::StorageFull) => Err(e),
         Err(_) => match to.symlink_metadata() {
             Ok(_) => Err(ErrorKind::AlreadyExists.into()),
@@ -754,12 +769,13 @@ mod tests {
         assert!(!place.trim());
         assert_eq!(left(&place.replaced), [vec![1], (5..15).collect(), (20..35).collect()].concat());
         // Of all together: the server's go first, then those from here.
-        place.most = (18, 1000);
+        // Removed files have room of their own.
+        place.most = (26, 1000);
         assert!(place.trim());
         assert_eq!((left(&place.replaced), left(&place.removed).len()), ((22..35).collect(), 5));
-        place.most = (1000, 5 * 7);
+        place.most = (1000, 5 * 4);
         assert!(place.trim() && !place.trim());
-        assert_eq!((left(&place.replaced), left(&place.removed).len()), (vec![33, 34], 5));
+        assert_eq!((left(&place.replaced), left(&place.removed)), (vec![33, 34], vec![3, 4]));
         // The same version is kept once.
         place.keep_version("a.ics", b"theirs").unwrap();
         place.keep_version("a.ics", b"theirs").unwrap();

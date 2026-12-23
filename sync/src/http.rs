@@ -183,7 +183,7 @@ impl Http {
     /// Every status is returned; see [`check`].
     pub fn send(&self, url: &Url, call: &Call<'_>) -> Result<Answer> {
         // ureq hides the password in its own lines, but not in this one.
-        if log::log_enabled!(target: "ureq_proto::util", log::Level::Trace) {
+        if ["ureq_proto", "ureq_proto::util"].iter().any(|target| log::log_enabled!(target: *target, log::Level::Trace)) {
             return Err(Error::PasswordInLog);
         }
         let mut url = url.clone();

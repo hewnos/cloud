@@ -1,6 +1,6 @@
 # hewn-sync
 
-A Rust library that keeps calendars and contacts in step with a server people already have, such as Nextcloud, through the open standards CalDAV and CardDAV. Hewn OS uses it; other programs may too. License: GPL-3.0-or-later (the rest of this repository is AGPL-3.0-or-later).
+A Rust library that keeps calendars and contacts in step with a server people already have, such as Nextcloud, through the open standards CalDAV and CardDAV. Hewn OS uses it; other programs may too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
 
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
@@ -34,8 +34,8 @@ What goes where:
 - An item is known by its UID as well as by its name. A renamed file stays the same item, also when files exchange their names. A server may give items names of its own, or new names later. Two different items with one file name stay two. Another item saved over a file removes the item that was there, and counts as a removal. The same goes for the server: when a name there belongs to another UID now, the item that had it counts as removed.
 - Changed on both sides: the folder gets the server's version, and this computer's is kept as a copy until `settle` is called (this one, the server's, or both).
 - A removal on the server moves the file here to a folder beside the state, where it stays for thirty days (`removed_files`, `put_back`).
-- Every version that a sync replaces here is kept for thirty days too (`replaced_files`), and so is a conflict's copy after `Settle::Theirs`. Nothing is deleted because the server is thought to have it: a server can be restored from a backup and lose it again. There is a limit: of each file the ten latest versions that came from the server, and ten thousand files or one gigabyte in all. The server's versions go first, those written here next, removed files last; `Status::copies_dropped` says when that last happened.
-- An item counts as saved only when the server was seen to have it. Until then it is never removed here. An item the server says it takes and never has is sent five times, then once a month (without a UID, five times only).
+- Every version that a sync replaces here is kept for thirty days too (`replaced_files`), and so is a conflict's copy after `Settle::Theirs`. Nothing is deleted because the server is thought to have it: a server can be restored from a backup and lose it again. There is a limit: of each file the ten latest versions that came from the server, and five thousand files or half a gigabyte, for removed and for replaced files each. The oldest go first, and the server's versions before those written here; `Status::copies_dropped` says when that last happened.
+- An item counts as saved only when the server was seen to have it. Until then it is never removed here. If the server has something with another UID under its name by then, ours is kept as a conflict: it may be somebody else's, or the server changes UIDs, and nothing tells which. An item the server says it takes and never has is sent five times, then once a month (without a UID, five times only).
 
 What needs an answer first; until then nothing is done:
 
