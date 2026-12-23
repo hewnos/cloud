@@ -60,6 +60,10 @@ struct Data {
     poisons: Vec<String>,
     /// refuses a second item with a UID (409).
     one_uid: bool,
+    /// Refuses to change the UID of an item (409).
+    fixed_uid: bool,
+    /// Answers 201 with a tag and saves nothing.
+    swallows_with_tag: bool,
     /// every change changes a line of the item and gives no tag.
     stamps: bool,
     /// Runs before the next list is made.
@@ -199,6 +203,8 @@ fn one(stream: TcpStream, data: &mut Data) {
         "PUT" | "DELETE" if header("if-match").is_some_and(|m| Some(m) != tag) || header("if-none-match").is_some() && tag.is_some() => (412, String::new(), String::new()),
         "PUT" if data.never_matches && header("if-match").is_some() => (412, String::new(), String::new()),
         "PUT" if data.one_uid && data.items.iter().any(|(n, i)| *n != name && uid_of(&i.1) == uid_of(&body)) => (409, String::new(), String::new()),
+        "PUT" if data.fixed_uid && data.items.get(&name).is_some_and(|i| uid_of(&i.1) != uid_of(&body)) => (409, String::new(), String::new()),
+        "PUT" if data.swallows_with_tag => (201, "ETag: \"9999\"\r\n".into(), String::new()),
         "PUT" if data.own_names && tag.is_none() => {
             let own = format!("srv{}.{}", data.count + 1, name.rsplit('.').next().unwrap());
             data.put(&own, &body);
@@ -303,6 +309,12 @@ impl Computer {
             Some(back) => fs::rename(self.base.join(back), self.folder()).unwrap(),
             None => fs::create_dir(self.folder()).unwrap(),
         }
+    }
+
+    fn change_state(&self, change: impl Fn(&mut serde_json::Value)) {
+        let mut state = serde_json::from_slice(&fs::read(self.state()).unwrap()).unwrap();
+        change(&mut state);
+        fs::write(self.state(), state.to_string()).unwrap();
     }
 
     fn removed(&self) -> Vec<String> {
@@ -962,6 +974,7 @@ fn removed_files_can_be_put_back() {
     let (at, rest) = group.split_once('-').unwrap();
     let age = |days: u64| format!("{}-{rest}", at.parse::<u64>().unwrap() - days * 24 * 60 * 60);
     fs::rename(base.join(&group), base.join(age(29))).unwrap();
+    a.change_state(|state| state["clock"]["since"] = 1.into());
     a.sync();
     assert_eq!(a.removed().len(), 1);
     fs::rename(base.join(age(29)), base.join(age(31))).unwrap();
@@ -2587,4 +2600,423 @@ fn r4_an_empty_uid_is_none() {
     a.sync();
     let data = data.lock().unwrap();
     assert_eq!((&data.items["p.ics"].1, &data.items["q.ics"].1), (&event("", "funeral"), &event("", "dentist, moved")));
+}
+
+fn swap_files(a: &Computer, one: &str, other: &str) {
+    fs::rename(a.file(one), a.file("aside")).unwrap();
+    fs::rename(a.file(other), a.file(one)).unwrap();
+    fs::rename(a.file("aside"), a.file(other)).unwrap();
+}
+
+/// By UID.
+fn on_the_server(data: &Shared) -> BTreeMap<String, String> {
+    data.lock().unwrap().items.values().map(|i| (uid_of(&i.1), i.1.clone())).collect()
+}
+
+/// Nothing is sent, removed or refused when files only change names.
+#[test]
+fn r4_files_that_only_change_names() {
+    for (one_uid, fixed_uid) in [(false, false), (true, false), (false, true)] {
+        let (data, a, _) = start(8);
+        a.sync();
+        a.sync();
+        let before = data.lock().unwrap().items.clone();
+        (data.lock().unwrap().one_uid, data.lock().unwrap().fixed_uid) = (one_uid, fixed_uid);
+        fs::rename(a.file("e1.ics"), a.file("Lunch.ics")).unwrap();
+        fs::rename(a.file("e0.ics"), a.file("e1.ics")).unwrap();
+        assert_eq!(a.sync(), nothing(), "a chain");
+        swap_files(&a, "e2.ics", "e3.ics");
+        assert_eq!(a.sync(), nothing(), "two exchanged");
+        assert_eq!(data.lock().unwrap().items, before);
+        // And each edit goes to its own item.
+        a.write("e2.ics", &event("e3", "edited"));
+        a.write("Lunch.ics", &event("e1", "edited"));
+        a.sync();
+        let there = on_the_server(&data);
+        assert_eq!((there.len(), &there["e3"], &there["e1"], &there["e2"]), (8, &event("e3", "edited"), &event("e1", "edited"), &event("e2", "first")));
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// Exchanged and edited at once: the UID tells which is which.
+#[test]
+fn r4_two_files_exchanged_and_edited() {
+    let (data, a, _) = start(8);
+    data.lock().unwrap().one_uid = true;
+    a.sync();
+    a.write("e0.ics", &event("e1", "edited"));
+    a.write("e1.ics", &event("e0", "edited"));
+    assert_eq!(a.sync().problems, []);
+    let there = on_the_server(&data);
+    assert_eq!((there.len(), &there["e0"], &there["e1"]), (8, &event("e0", "edited"), &event("e1", "edited")));
+}
+
+/// A file with another item saved over it: the old item goes, the new comes.
+#[test]
+fn r4_another_item_saved_over_a_file() {
+    for fixed_uid in [false, true] {
+        let (data, a, _) = start(8);
+        a.sync();
+        data.lock().unwrap().fixed_uid = fixed_uid;
+        a.write("e0.ics", &event("another", "dentist"));
+        let report = a.sync();
+        assert_eq!((report.problems, report.removed_there.len()), (vec![], 1));
+        let there = on_the_server(&data);
+        assert!(there.len() == 8 && there.contains_key("another") && !there.contains_key("e0"));
+        assert_eq!(a.sync(), nothing());
+        assert_eq!(a.text("e0.ics"), event("another", "dentist"));
+    }
+}
+
+/// The same for ten of ten is a question, and "put them back" works.
+#[test]
+fn r4_all_files_replaced_by_other_items() {
+    let (data, a, _) = start(10);
+    a.sync();
+    for i in 0..10 {
+        a.write(&format!("e{i}.ics"), &event(&format!("other {i}"), "from another calendar"));
+    }
+    assert_eq!(a.sync_with(Answer::None), Err(Error::ManyRemovals { side: Side::Server, removed: 10, total: 10 }));
+    a.sync_with(Answer::Restore { side: Side::Server }).unwrap();
+    assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (20, 20));
+    assert_eq!(a.sync(), nothing());
+}
+
+/// A calendar emptied and filled again from an export: the same items under
+/// other names. Edits made here meanwhile arrive.
+#[test]
+fn r4_the_server_gives_items_new_names() {
+    for one_uid in [true, false] {
+        let (data, a, _) = start(6);
+        a.sync();
+        a.sync();
+        a.write("e0.ics", &event("e0", "edited here"));
+        a.write("e1.ics", &event("e1", "edited here"));
+        {
+            let mut data = data.lock().unwrap();
+            data.one_uid = one_uid;
+            for i in 0..6 {
+                let (name, text) = (format!("e{i}.ics"), event(&format!("e{i}"), if matches!(i, 1 | 2) { "edited there" } else { "first" }));
+                data.delete(&name);
+                data.put(&format!("srv{i}.ics"), &text);
+            }
+        }
+        let report = a.sync();
+        assert_eq!((report.conflicts.len(), report.problems), (1, vec![]));
+        assert_eq!((a.files().len(), data.lock().unwrap().items.len()), (6, 6));
+        assert_eq!((a.text("e1.ics"), a.text("e2.ics"), a.copies()), (event("e1", "edited there"), event("e2", "edited there"), vec![event("e1", "edited here")]));
+        assert_eq!(on_the_server(&data)["e0"], event("e0", "edited here"));
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// Taken with a tag and not kept: noticed at the next sync.
+#[test]
+fn r4_taken_with_a_tag_and_not_kept() {
+    let (data, a, _) = start(3);
+    a.sync();
+    data.lock().unwrap().swallows_with_tag = true;
+    a.write("new.ics", &event("new", "only copy"));
+    a.write("e0.ics", &event("e0", "edited"));
+    a.sync();
+    let report = a.sync();
+    assert!(report.problems.iter().any(|p| p.file == "e0.ics" && p.reason == ProblemReason::NotDelivered), "{report:?}");
+    assert_eq!((a.text("e0.ics"), a.text("new.ics")), (event("e0", "edited"), event("new", "only copy")));
+    data.lock().unwrap().swallows_with_tag = false;
+    a.sync();
+    a.sync();
+    let there = on_the_server(&data);
+    assert_eq!((&there["e0"], &there["new"]), (&event("e0", "edited"), &event("new", "only copy")));
+    assert_eq!(a.sync(), nothing());
+}
+
+/// Sent five times, then once a day, also after the clock was ahead.
+#[test]
+fn r4_an_item_that_is_never_kept_is_not_sent_for_ever() {
+    let (data, a, _) = start(3);
+    a.sync();
+    data.lock().unwrap().swallows = true;
+    a.write("new.ics", &event("new", "only copy"));
+    let sent: usize = (0..10).map(|_| a.sync().sent.len()).sum();
+    assert_eq!(sent, 5);
+    assert_eq!(a.status().problems[0].code, "not-delivered");
+    a.write("new.ics", &event("new", "changed"));
+    let sent: usize = (0..10).map(|_| a.sync().sent.len()).sum();
+    assert_eq!(sent, 5, "an edit starts the count anew");
+    data.lock().unwrap().swallows = false;
+    a.change_state(|state| (state["items"]["new.ics"]["tries"], state["items"]["new.ics"]["tried"]) = (5.into(), 2_500_000_000_u64.into()));
+    a.sync();
+    assert!(on_the_server(&data).contains_key("new"));
+}
+
+/// One file name for one item after another.
+#[test]
+fn r4_a_file_name_used_again_and_again() {
+    let (data, a, _) = start(1);
+    a.sync();
+    for i in 0..5 {
+        a.write("invite.ics", &event(&format!("u{i}"), "x"));
+        assert_eq!(a.sync().problems, []);
+        fs::rename(a.file("invite.ics"), a.file(&format!("Lunch {i}.ics"))).unwrap();
+        a.sync();
+    }
+    assert_eq!((data.lock().unwrap().items.len(), a.files().len()), (6, 6));
+}
+
+/// Without a UID an item is known by its contents, and when the server
+/// changes those as well, sending has an end.
+#[test]
+fn r4_the_servers_own_names_and_no_uid() {
+    for stamps in [false, true] {
+        let (data, a) = contacts();
+        (data.lock().unwrap().own_names, data.lock().unwrap().no_tokens) = (true, true);
+        a.sync();
+        a.write("anna.vcf", &card(None, "Anna"));
+        for _ in 0..12 {
+            a.sync();
+            if stamps {
+                // The server's version is never what was sent.
+                let mut data = data.lock().unwrap();
+                let names: Vec<String> = data.items.keys().cloned().collect();
+                for name in &names {
+                    data.put(name, &card(None, &format!("Anna, {name}")));
+                }
+            }
+            a.change_state(|state| {
+                for item in state["items"].as_object_mut().unwrap().values_mut().filter(|i| i["tried"].is_u64()) {
+                    item["tried"] = 1.into();
+                }
+            });
+        }
+        let there = data.lock().unwrap().items.len();
+        assert!(there <= if stamps { 5 } else { 1 }, "{there}");
+    }
+}
+
+/// The server took an item under a name of its own and cannot give it out.
+#[test]
+fn r4_the_servers_own_name_and_an_item_that_fails() {
+    let (data, a, _) = start(2);
+    (data.lock().unwrap().own_names, data.lock().unwrap().no_tokens) = (true, true);
+    a.sync();
+    a.write("lunch.ics", &event("lunch", "x"));
+    a.sync();
+    let own = data.lock().unwrap().items.keys().find(|n| n.starts_with("srv")).unwrap().clone();
+    data.lock().unwrap().poisons = vec![own];
+    for _ in 0..4 {
+        let _ = a.sync_with(Answer::None);
+    }
+    assert_eq!(data.lock().unwrap().items.len(), 3);
+    data.lock().unwrap().poisons.clear();
+    a.sync();
+    assert_eq!((a.files().len(), a.sync()), (3, nothing()));
+}
+
+/// A removal here stays one when only the tag changed on the server, and
+/// when the server's own name for the item was not known yet.
+#[test]
+fn r4_removed_items_stay_removed() {
+    let (data, a, _) = start(8);
+    data.lock().unwrap().own_names = true;
+    a.sync();
+    a.write("lunch.ics", &event("lunch", "x"));
+    a.sync();
+    fs::remove_file(a.file("lunch.ics")).unwrap();
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    data.lock().unwrap().put("e0.ics", &event("e0", "first"));
+    a.sync();
+    let there = on_the_server(&data);
+    assert!(there.len() == 7 && !there.contains_key("lunch") && !there.contains_key("e0"));
+    assert_eq!((a.files().len(), a.sync()), (7, nothing()));
+    // A change there still wins.
+    fs::remove_file(a.file("e1.ics")).unwrap();
+    data.lock().unwrap().put("e1.ics", &event("e1", "changed"));
+    a.sync();
+    assert_eq!(a.text("e1.ics"), event("e1", "changed"));
+}
+
+/// Some servers allow two items with one UID. After the state is lost, each
+/// file still finds its own.
+#[test]
+fn r4_two_items_with_one_uid_and_a_lost_state() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().put("p.ics", &event("same", "one"));
+    data.lock().unwrap().put("q.ics", &event("same", "two"));
+    a.sync();
+    for _ in 0..3 {
+        fs::remove_file(a.state()).unwrap();
+        a.sync();
+        assert_eq!((a.files().len(), data.lock().unwrap().items.len(), a.copies().len()), (3, 3, 0));
+    }
+}
+
+/// A program that syncs whenever the folder changes must come to rest.
+#[test]
+fn r4_a_refused_file_does_not_touch_the_folder() {
+    let (data, a, _) = start(3);
+    a.sync();
+    data.lock().unwrap().dislikes = Some(("bad.ics".into(), 403));
+    a.write("bad.ics", &event("bad", "x"));
+    a.write("half.ics", "BEGIN:VCALENDAR");
+    a.sync();
+    let mark = fs::read(a.file(".hewn-sync")).unwrap();
+    a.sync();
+    assert_eq!(fs::read(a.file(".hewn-sync")).unwrap(), mark);
+    data.lock().unwrap().put("e0.ics", &event("e0", "changed"));
+    a.sync();
+    assert_ne!(fs::read(a.file(".hewn-sync")).unwrap(), mark, "a copy of the folder made before would not show");
+}
+
+/// What is kept for a month is kept, whatever the clock did.
+#[test]
+fn r4_a_clock_that_was_wrong() {
+    let (data, a, _) = start(8);
+    a.sync();
+    data.lock().unwrap().delete("e0.ics");
+    a.sync();
+    let base = a.base.join("state/calendar.json.removed");
+    let group = || fs::read_dir(&base).unwrap().next().unwrap().unwrap().path();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // Removed when the clock said 2022; the last sync was then, too.
+    fs::rename(group(), base.join("1641038400-aa")).unwrap();
+    a.change_state(|state| state["clock"] = serde_json::json!({ "since": 1_641_000_000, "last": 1_641_038_400 }));
+    a.sync();
+    a.sync();
+    assert_eq!(a.removed().len(), 1);
+    // The clock was a month ahead for the last sync.
+    a.change_state(|state| state["clock"] = serde_json::json!({ "since": 1, "last": now + 40 * 86_400 }));
+    a.sync();
+    a.sync();
+    assert_eq!(a.removed().len(), 1);
+    // Starting anew with the folder says nothing about the clock.
+    a.change_state(|state| state["clock"] = serde_json::json!({ "since": now - 31 * 86_400, "last": now }));
+    fs::remove_file(a.file(".hewn-sync")).unwrap();
+    a.write("e1.ics", &event("e1", "edited"));
+    let since = |a: &Computer| serde_json::from_slice::<serde_json::Value>(&fs::read(a.state()).unwrap()).unwrap()["clock"]["since"].as_u64();
+    a.sync_with(Answer::UseThisFolder).unwrap();
+    assert_eq!(since(&a), Some(now - 31 * 86_400));
+    a.sync();
+    assert_eq!(a.removed().len(), 0);
+}
+
+/// A server that fails over everything is left alone after ten items.
+#[test]
+fn r4_ten_failures_end_the_reading() {
+    let (data, a, _) = start(40);
+    data.lock().unwrap().poisons = (0..40).map(|i| format!("e{i}.ics")).collect();
+    data.lock().unwrap().requests_left = Some(1000);
+    assert!(a.sync_with(Answer::None).is_err());
+    let used = 1000 - data.lock().unwrap().requests_left.unwrap();
+    assert!(used < 20, "{used} requests");
+}
+
+/// Files renamed, exchanged, copied, moved over one another, edited and
+/// removed at random, with changes on the server: after each round two syncs
+/// make both sides the same, and nothing is left to do.
+#[test]
+fn r4_file_names_at_random() {
+    let number = |what: &str, or: u64| std::env::var(what).map_or(or, |s| s.parse().unwrap());
+    let first = number("HEWN_SYNC_FIRST_SEED", 1);
+    for seed in first..first + number("HEWN_SYNC_SEEDS", 10) {
+        let mut x: u64 = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let (data, a, _) = start(6);
+        data.lock().unwrap().no_tokens = seed % 3 == 0;
+        a.sync();
+        let mut log = Vec::new();
+        for step in 0..25 {
+            for _ in 0..=next(4) {
+                let files: Vec<String> = a.files().into_keys().collect();
+                let there: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+                if files.len() < 2 || there.is_empty() {
+                    break;
+                }
+                let (one, other, item) = (&files[next(files.len())], &files[next(files.len())], &there[next(there.len())]);
+                let (what, n) = (next(10), next(6));
+                log.push(format!("{step}: {what} {one} {other} {item} {n}"));
+                match what {
+                    0 => a.write(&format!("n{n}.ics"), &event(&format!("u{seed}-{}", log.len()), &format!("{step}"))),
+                    1 | 2 => a.write(one, &event(&uid_of(&a.text(one)), &format!("edit {step}"))),
+                    3 => fs::rename(a.file(one), a.file(&format!("n{n}.ics"))).unwrap(),
+                    4 if one != other => swap_files(&a, one, other),
+                    5 => fs::rename(a.file(one), a.file(other)).unwrap(),
+                    6 => a.write(&format!("copy{}.ics", n % 3), &a.text(one)),
+                    7 => fs::remove_file(a.file(one)).unwrap(),
+                    8 => {
+                        let mut data = data.lock().unwrap();
+                        let uid = uid_of(&data.items[item].1);
+                        data.put(item, &event(&uid, &format!("there {step}")));
+                    }
+                    9 => data.lock().unwrap().delete(item),
+                    _ => {}
+                }
+            }
+            for _ in 0..2 {
+                log.push(format!("   {:?}", a.try_sync(true)));
+            }
+            let mut here: Vec<String> = a.files().into_values().collect();
+            let mut there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+            here.sort();
+            there.sort();
+            assert!(here == there, "seed {seed}: {} files, {} items\n{}", here.len(), there.len(), log.join("\n"));
+            assert_eq!(a.try_sync(true), Ok(nothing()), "seed {seed}\n{}", log.join("\n"));
+        }
+    }
+}
+
+/// Without a UID a renamed file is known by its contents, and nothing else
+/// without one is taken for it.
+#[test]
+fn r4_other_names_without_a_uid() {
+    let (data, a) = contacts();
+    for name in ["Anna", "Ben", "Cleo", "Dora", "Emil"] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+    }
+    a.sync();
+    fs::rename(a.file("Anna.vcf"), a.file("sister.vcf")).unwrap();
+    assert_eq!(a.sync(), nothing());
+    // Ben is removed there and Zoe is new: two people.
+    data.lock().unwrap().delete("Ben.vcf");
+    data.lock().unwrap().put("Zoe.vcf", &card(None, "Zoe"));
+    let report = a.sync();
+    assert_eq!((report.removed_here, report.received), (vec!["Ben.vcf".to_owned()], vec!["Zoe.vcf".to_owned()]));
+}
+
+/// An edit the server did not keep, and then the file is removed: that is a
+/// removal, not a change on the server.
+#[test]
+fn r4_removed_after_an_edit_that_was_not_kept() {
+    let (data, a, _) = start(8);
+    a.sync();
+    data.lock().unwrap().swallows_with_tag = true;
+    a.write("e0.ics", &event("e0", "edited"));
+    a.sync();
+    data.lock().unwrap().swallows_with_tag = false;
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    a.sync();
+    assert!(!a.file("e0.ics").exists() && !on_the_server(&data).contains_key("e0"));
+}
+
+/// A copy of the folder from before a file was sent is an older one.
+#[test]
+fn r4_an_older_copy_from_before_a_file_was_sent() {
+    let (data, a, _) = start(8);
+    a.sync();
+    a.sync();
+    let copy = a.files();
+    let mark = fs::read(a.file(".hewn-sync")).unwrap();
+    for i in 0..2 {
+        a.write(&format!("new{i}.ics"), &event(&format!("new{i}"), "x"));
+        a.sync();
+    }
+    a.swap("away", None);
+    copy.iter().for_each(|(name, text)| a.write(name, text));
+    fs::write(a.file(".hewn-sync"), mark).unwrap();
+    assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
+    assert_eq!(data.lock().unwrap().items.len(), 10);
 }

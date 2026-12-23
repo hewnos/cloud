@@ -61,6 +61,9 @@ const FAILURES: usize = 10;
 /// How often the whole list is read although the server gives changes: some
 /// changes are never named, as after a server was restored from a backup.
 const WHOLE_LIST: u64 = 7 * 24 * 60 * 60;
+/// After so long without a sync, or when time went backward, the clock may
+/// have been wrong: what is kept for some weeks is counted from now.
+const CLOCK_JUMP: u64 = 14 * DAY;
 /// In place of a time: this run found a reason to read the whole list.
 const LIST_WANTED: u64 = u64::MAX;
 
@@ -231,7 +234,10 @@ struct Known {
     /// The server was seen to have it, not only said that it took it.
     seen: bool,
     decided: Option<Decided>,
-    /// How often it was sent without being seen there, and when last.
+    /// While it is not seen: what the server had before.
+    before: Option<Hash>,
+    /// How often these contents were sent without being seen there, and when
+    /// last.
     tries: u32,
     tried: u64,
 }
@@ -276,6 +282,8 @@ struct State {
     problems: Vec<StoredProblem>,
     here: Removed,
     server: Removed,
+    /// Since when the clock has run without a jump, and its last time.
+    clock: (u64, u64),
 }
 
 /// Syncs `folder` with `collection` once. The state goes to `state`, a file
@@ -289,10 +297,11 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     // Left from a `stop_syncing` cut short: this is a new start.
     remove_own(&beside(state, "stopping"))?;
     let place = Place::new(folder, state, client.options().max_item);
-    place.forget_old(KEEP_REMOVED);
-    let state = State::load(state, Some(&collection.url))?;
+    let mut state = State::load(state, Some(&collection.url))?;
+    state.look_at_clock(seconds());
+    place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), listed: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashMap::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, counted: false, unread: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -689,6 +698,8 @@ struct Listing {
     named: HashSet<String>,
     /// Gone without a word, though the server can say so.
     doubted: HashSet<String>,
+    /// Known items for which the server cannot say whether it has them.
+    unsure: Vec<String>,
     whole: bool,
 }
 
@@ -702,8 +713,12 @@ struct Run<'a> {
     left: BTreeSet<String>,
     unsaved: usize,
     unknown: Unknown,
-    /// Items the server has mentioned as there.
-    listed: HashSet<String>,
+    /// The folder's mark, locked to the end of the run.
+    mark: Option<Held>,
+    /// This run changed something and has noted it; see `count_on`.
+    counted: bool,
+    /// The server has new items that it does not give out.
+    unread: bool,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
     /// The server failed over many items in a row: the rest was left.
@@ -713,20 +728,22 @@ struct Run<'a> {
     /// Items with an edit here whose version on the server turned out to be
     /// the known one after all: the edit is still to be sent.
     edited: Vec<String>,
-    /// Items sent in this run, with the version known before. If the
-    /// server's differs right after, it mostly wrote it in its own way.
-    just_sent: HashMap<String, Option<Hash>>,
+    /// Items sent in this run. If the server's version differs right after,
+    /// it mostly wrote it in its own way.
+    just_sent: HashSet<String>,
 }
 
 impl Run<'_> {
     fn go(&mut self, answer: Answer) -> Result<()> {
-        // Held to the end.
-        let mark = self.attach(answer)?;
+        self.mark = Some(self.attach(answer)?);
         self.note(answer);
         let mut files = self.scan()?;
-        let whole = seconds().saturating_sub(self.state.last_whole_list) > WHOLE_LIST;
+        let whole = !within(self.state.last_whole_list, WHOLE_LIST);
         let mut listing = self.changes_there(whole)?;
-        self.renames(&files);
+        // Which file and which item on the server belong to which known item
+        // is settled here, before anything is taken for new or for gone.
+        self.pair_files(&files);
+        self.pair_items(&files, &mut listing)?;
 
         let mut plan: Vec<Step> = Vec::new();
         for (name, known) in &self.state.items {
@@ -748,9 +765,10 @@ impl Run<'_> {
         files.retain(|file, _| !self.files.has(file));
         for (file, content) in &files {
             if let Ok(content) = content {
-                let [first, second] = server_names(file, self.extension());
-                self.unknown.by_name.entry(second).or_insert_with(|| file.clone());
-                self.unknown.by_name.insert(first, file.clone());
+                let mut names = server_names(file, self.extension(), content.uid(), &content.hash);
+                let first = names.next();
+                self.unknown.by_name.entry(names.next().unwrap_or_default()).or_insert_with(|| file.clone());
+                self.unknown.by_name.insert(first.unwrap_or_default(), file.clone());
                 if let Some(uid) = content.uid() {
                     self.unknown.by_uid.insert(uid.to_owned(), file.clone());
                     self.unknown.uids.insert(file.clone(), uid.to_owned());
@@ -761,9 +779,6 @@ impl Run<'_> {
             self.report.problems.push(Problem { file: String::new(), reason: ProblemReason::UnusableName });
         }
         let mut fetch: Vec<String> = listing.there.iter().filter(|(_, t)| **t == There::Changed).map(|(name, _)| name.clone()).collect();
-        if !(plan.is_empty() && fetch.is_empty() && files.is_empty()) {
-            self.count_on(&mark)?;
-        }
 
         // Others' changes first: they arrive even when sending fails.
         let mut rest = Vec::new();
@@ -794,10 +809,6 @@ impl Run<'_> {
         let removals = rest.iter().position(|(_, there, here)| (*there, here) == (There::Same, &Here::Gone)).unwrap_or(rest.len());
         let removals = rest.split_off(removals);
         for (name, there, here) in rest {
-            // It may have turned out to have another name on the server.
-            if !self.state.items.contains_key(&name) {
-                continue;
-            }
             match (there, here) {
                 (There::Gone, Here::Same) => self.remove_here(&name)?,
                 (There::Gone, Here::Gone) => self.forget(&name)?,
@@ -865,9 +876,14 @@ impl Run<'_> {
         }
     }
 
-    /// Notes in the folder and in the state that this run changes something,
-    /// before it does. A copy of the folder made earlier then shows.
-    fn count_on(&mut self, mark: &Held) -> Result<()> {
+    /// Notes in the folder and in the state, once, that this run changes
+    /// something. Call it before a change in the folder and before one is
+    /// noted in the state: a copy of the folder made earlier then shows. A
+    /// run that changes nothing must not write to the folder, or a program
+    /// that watches it would never stop syncing.
+    fn count_on(&mut self) -> Result<()> {
+        let Some(mark) = self.mark.as_ref().filter(|_| !self.counted) else { return Ok(()) };
+        self.counted = true;
         let there = self.place.mark().map_or(0, |m| m.count);
         if let Some((id, count)) = &mut self.state.folder {
             *count = there.max(*count) + 1;
@@ -897,7 +913,7 @@ impl Run<'_> {
             if answer == Answer::UseThisFolder {
                 // As with a lost state: compare everything, remove nothing.
                 let fresh = State::new(&self.state.path, &self.state.url);
-                self.state = State { last_success: self.state.last_success, ..fresh };
+                self.state = State { last_success: self.state.last_success, clock: self.state.clock, ..fresh };
                 self.files = Names::default();
             }
             let id = new_id()?;
@@ -979,51 +995,114 @@ impl Run<'_> {
         Ok(files)
     }
 
-    /// A file under another name is the same item: nothing to remove and to
-    /// make anew, which would look like a cancellation to others. That goes
-    /// for a file moved over another item's file, too: then the other item
-    /// is the one without a file.
-    fn renames(&mut self, files: &Files) {
-        let owner: HashMap<String, String> = self.state.items.iter().map(|(name, k)| (k.file.clone(), name.clone())).collect();
-        let mut by_hash: HashMap<Hash, String> = HashMap::new();
-        let mut by_uid: HashMap<String, String> = HashMap::new();
-        for (file, content) in files.iter() {
-            let Ok(content) = content else { continue };
-            let free = match owner.get(file).and_then(|name| self.state.items.get(name)) {
-                None => true,
-                Some(its) => content.hash != its.hash && content.uid().is_some_and(|u| its.uid.as_deref().is_some_and(|its| its != u)),
+    /// Finds the file of each known item. A file under another name is the
+    /// same item: nothing to remove and to make anew, which would look like a
+    /// cancellation to others. A file that holds another UID by now is not
+    /// the item's any more. So files may be renamed in a chain, exchanged, or
+    /// moved over one another.
+    fn pair_files(&mut self, files: &Files) {
+        let at_home = |known: &Known| match files.get(&known.file) {
+            None => false,
+            Some(Err(_)) => true,
+            Some(Ok(content)) => content.hash == known.hash || content.uid().is_none_or(|u| known.uid.as_deref().is_none_or(|its| its == u)),
+        };
+        let (home, away): (Vec<_>, Vec<_>) = self.state.items.iter().partition(|(_, known)| at_home(known));
+        let mut names = Names::of(home.iter().map(|(_, known)| known.file.as_str()));
+        let mut free: Vec<(&String, &Content)> = files.iter().filter_map(|(f, c)| Some((f, c.as_ref().ok()?))).filter(|(f, _)| !names.has(f)).collect();
+        let away: Vec<(String, Known)> = away.into_iter().map(|(name, known)| (name.clone(), known.clone())).collect();
+        let found = pair(&away, &mut free, |(_, known), (_, content)| content.hash == known.hash, |(_, known), (_, content)| known.uid.is_some() && content.uid() == known.uid.as_deref());
+        for ((_, known), file) in away.iter().zip(&found) {
+            if let Some((file, _)) = file {
+                names.add(file);
+            } else if !files.contains_key(&known.file) {
+                names.add(&known.file);
+            }
+        }
+        self.files = names;
+        for ((name, known), file) in away.iter().zip(found) {
+            let file = match file {
+                Some((file, _)) => file.clone(),
+                None if !files.contains_key(&known.file) => continue,
+                // Gone, and its name is another item's. This is where it
+                // goes if it comes back.
+                None => self.marked_name(name),
             };
-            if free {
-                by_hash.insert(content.hash, file.clone());
-                if let Some(uid) = content.uid() {
-                    by_uid.insert(uid.to_owned(), file.clone());
+            self.files.add(&file);
+            if let Some(known) = self.state.items.get_mut(name) {
+                known.file = file;
+            }
+        }
+    }
+
+    /// Finds known items that have another name on the server now: it gave
+    /// them one when they were sent, or was filled anew from an export. Also
+    /// finds out whether an item removed here really changed there, or only
+    /// its tag did.
+    fn pair_items(&mut self, files: &Files, listing: &mut Listing) -> Result<()> {
+        let items = &self.state.items;
+        let gone: Vec<(String, Known)> = items.iter().filter(|(name, _)| listing.there.get(*name) == Some(&There::Gone) || listing.unsure.contains(name)).map(|(name, known)| (name.clone(), known.clone())).collect();
+        let ask = |name: &String| items.get(name).map_or(!gone.is_empty(), |known| !files.contains_key(&known.file));
+        let ask: Vec<String> = listing.there.iter().filter(|(name, there)| **there == There::Changed && ask(name)).map(|(name, _)| name.clone()).collect();
+        let mut new = Vec::new();
+        for item in self.peek(&ask)? {
+            match self.state.items.get_mut(&item.name) {
+                None => new.push(item),
+                Some(known) if known.is_still(&item) => {
+                    known.found(&item);
+                    listing.there.remove(&item.name);
+                }
+                Some(_) => {}
+            }
+        }
+        self.unread = ask.iter().filter(|name| !self.state.items.contains_key(*name)).count() > new.len();
+        let mut free: Vec<&Peek> = new.iter().collect();
+        let found = pair(&gone, &mut free, |(_, known), item| item.hash == known.hash, |(_, known), item| known.uid.is_some() && item.uid == known.uid);
+        for ((old, mut known), item) in gone.into_iter().zip(found) {
+            let Some(item) = item else { continue };
+            if known.is_still(item) {
+                known.found(item);
+                listing.there.remove(&item.name);
+            }
+            listing.there.remove(&old);
+            listing.unsure.retain(|name| *name != old);
+            self.state.items.remove(&old);
+            self.state.items.insert(item.name.clone(), known);
+        }
+        for name in std::mem::take(&mut listing.unsure) {
+            let file = self.file_for(&name, None);
+            self.problem(file, ProblemReason::NotDelivered, Some(&name));
+        }
+        Ok(())
+    }
+
+    /// Reads items without keeping them. Those that cannot be read are left
+    /// out; `receive` says why.
+    fn peek(&self, names: &[String]) -> Result<Vec<Peek>> {
+        let mut found = Vec::new();
+        let mut add = |items: Vec<Item>| found.extend(items.into_iter().map(|i| Peek { hash: hash(&i.data), uid: Shape::of(&i.data, self.block()).uid().map(str::to_owned), etag: i.etag.unwrap_or_default(), name: i.name }));
+        let mut failures = 0;
+        for part in names.chunks(SAVE_EVERY) {
+            match self.client.read(self.collection, part) {
+                Ok(items) => add(items),
+                Err(e) if !about_one_item(&e) => return Err(e),
+                Err(_) => {
+                    for name in part {
+                        match self.client.read(self.collection, std::slice::from_ref(name)) {
+                            Ok(items) => {
+                                add(items);
+                                failures = 0;
+                            }
+                            Err(e) if about_one_item(&e) => failures += 1,
+                            Err(e) => return Err(e),
+                        }
+                        if failures >= FAILURES {
+                            return Ok(found);
+                        }
+                    }
                 }
             }
         }
-        let mut taken: HashSet<String> = HashSet::new();
-        let mut moved = Vec::new();
-        for (name, known) in &self.state.items {
-            if files.contains_key(&known.file) {
-                continue;
-            }
-            let found = by_hash.get(&known.hash).or_else(|| by_uid.get(known.uid.as_deref()?));
-            if let Some(file) = found.filter(|f| !taken.contains(*f)) {
-                taken.insert(file.clone());
-                moved.push((name.clone(), known.file.clone(), file.clone()));
-            }
-        }
-        for (name, old, new) in moved {
-            if let Some(other) = owner.get(&new).and_then(|o| self.state.items.get_mut(o)) {
-                // It keeps a name, though of a file that is not there.
-                other.file = old;
-            } else {
-                self.files.remove(&old);
-                self.files.add(&new);
-            }
-            if let Some(known) = self.state.items.get_mut(&name) {
-                known.file = new;
-            }
-        }
+        Ok(found)
     }
 
     fn block(&self) -> &'static str {
@@ -1063,11 +1142,12 @@ impl Run<'_> {
         let missing = known.keys().filter(|k| (whole || named.contains(*k)) && !listed.contains_key(*k));
         let mut look: BTreeSet<String> = missing.cloned().collect();
         look.extend(self.state.left.iter().filter(|l| !listed.contains_key(*l)).cloned());
+        // A good server names each item sent from here in the next list. One
+        // it does not name was perhaps never kept.
+        look.extend(known.iter().filter(|(name, k)| !k.seen && !listed.contains_key(*name)).map(|(name, _)| name.clone()));
         let (alive, unsure) = self.alive(look.iter().cloned().collect())?;
-        for name in unsure {
-            look.remove(&name);
-            let file = self.file_for(&name, None);
-            self.problem(file, ProblemReason::NotDelivered, Some(&name));
+        for name in &unsure {
+            look.remove(name);
         }
         for (name, etag) in alive {
             look.remove(&name);
@@ -1078,7 +1158,6 @@ impl Run<'_> {
         let doubted = look.iter().filter(|g| could_name && !named.contains(*g) && !self.state.left.contains(*g)).cloned().collect();
         let mut there: BTreeMap<String, There> = look.into_iter().map(|g| (g, There::Gone)).collect();
         for (name, etag) in listed {
-            self.listed.insert(name.clone());
             match known.get_mut(&name) {
                 Some(k) if !k.etag.is_empty() && Some(&k.etag) == etag.as_ref() => (k.seen, k.tries) = (true, 0),
                 _ => {
@@ -1086,7 +1165,7 @@ impl Run<'_> {
                 }
             }
         }
-        Ok(Listing { there, token, skipped, named, doubted, whole })
+        Ok(Listing { there, token, skipped, named, doubted, unsure, whole })
     }
 
     /// Which of these the server has, and for which it cannot say.
@@ -1231,23 +1310,9 @@ impl Run<'_> {
         self.state.items.get(name).map_or_else(|| self.file_name(name, uid), |k| k.file.clone())
     }
 
-    /// Some servers give new items names of their own. An item sent from
-    /// here that the server does not list, and a new one with its UID, are
-    /// the same.
-    fn takes_name(&mut self, name: &str, uid: Option<&str>) {
-        if self.state.items.contains_key(name) || uid.is_none() {
-            return;
-        }
-        let its = |(n, k): (&String, &Known)| (!k.seen && k.uid.as_deref() == uid && !self.listed.contains(n)).then(|| n.clone());
-        if let Some(known) = self.state.items.iter().find_map(its).and_then(|old| self.state.items.remove(&old)) {
-            self.state.items.insert(name.to_owned(), known);
-        }
-    }
-
     /// Puts the server's version into the folder.
     fn keep(&mut self, item: Item) -> Result<()> {
         let shape = Shape::of(&item.data, self.block());
-        self.takes_name(&item.name, shape.uid());
         let file = self.file_for(&item.name, shape.uid());
         if item.data.len() > self.client.options().max_item || !shape.whole {
             self.problem(file, if shape.whole { ProblemReason::TooLarge } else { ProblemReason::NotAnItem }, Some(&item.name));
@@ -1261,14 +1326,19 @@ impl Run<'_> {
         };
         let current = match &look {
             Look::File { hash, .. } => Some(*hash),
-            _ => None,
+            Look::Missing => None,
+            Look::NotAFile => {
+                self.problem(file, ProblemReason::NotAFile, Some(&item.name));
+                return Ok(());
+            }
         };
-        let mut row = Known { file: file.clone(), etag: item.etag.unwrap_or_default(), hash: new, uid: shape.uid().map(str::to_owned), seen: true, decided: None, tries: 0, tried: 0 };
+        self.count_on()?;
+        let mut row = Known { file: file.clone(), etag: item.etag.unwrap_or_default(), hash: new, uid: shape.uid().map(str::to_owned), seen: true, decided: None, before: None, tries: 0, tried: 0 };
         let known_there = known.as_ref().is_some_and(|k| k.hash == new);
         if known_there && current.is_some_and(|c| c != new) {
             // Only its tag is new; the edit here is made from this version.
             self.edited.push(item.name.clone());
-        } else if current.is_some_and(|c| c != new) && self.just_sent.get(&item.name) == Some(&Some(new)) {
+        } else if current.is_some_and(|c| c != new) && known.as_ref().is_some_and(|k| !k.seen && k.before == Some(new)) {
             // The server said it took the edit and still has the version
             // from before. The edit stays and is sent again next time.
             self.problem(file.clone(), ProblemReason::NotDelivered, None);
@@ -1277,7 +1347,7 @@ impl Run<'_> {
             // Sent from here, but the server was never seen to have it: what
             // it has now may be someone else's, or less than it was given.
             let unseen = known.as_ref().filter(|k| !k.seen);
-            let just_sent = self.just_sent.contains_key(&item.name);
+            let just_sent = self.just_sent.contains(&item.name);
             let less = matches!(&look, Look::File { data: Some(old), .. } if Shape::of(old, self.block()).parts > shape.parts);
             if unseen.is_some_and(|k| less || k.etag.is_empty() && !just_sent) {
                 synced.clear();
@@ -1309,7 +1379,9 @@ impl Run<'_> {
             self.problem(known.file, ProblemReason::NoVersions, None);
             return Ok(());
         }
-        if anew && !known.seen && known.tries >= TRIES && seconds().saturating_sub(known.tried) < DAY {
+        // It may be among those the server has and does not give out now,
+        // under a name of the server's own. Another copy helps nobody.
+        if anew && !known.seen && self.unread {
             self.problem(known.file, ProblemReason::NotDelivered, Some(name));
             return Ok(());
         }
@@ -1319,6 +1391,12 @@ impl Run<'_> {
             }
             return Ok(());
         };
+        // Without a UID nothing tells whether each try made one more item
+        // there, so there is an end to it.
+        if anew && !known.seen && known.hash == hash && known.tries >= TRIES && (known.uid.is_none() || within(known.tried, DAY)) {
+            self.problem(known.file, ProblemReason::NotDelivered, Some(name));
+            return Ok(());
+        }
         let result = match anew {
             true => self.client.create(self.collection, name, &data),
             false => self.client.update(self.collection, name, &known.etag, &data),
@@ -1327,15 +1405,12 @@ impl Run<'_> {
     }
 
     fn send_new(&mut self, file: &str, again: &mut Vec<String>) -> Result<()> {
-        // A name of the file's own that is always the same, so that a run
-        // cut short after sending finds the item again. The first may be
-        // taken by an item that has another file here.
-        let names = server_names(file, self.extension());
-        let Some(name) = names.into_iter().find(|n| !self.state.items.contains_key(n)) else {
-            self.problem(file.to_owned(), ProblemReason::UnusableName, None);
-            return Ok(());
-        };
         let Some((data, hash)) = self.sendable(file)? else { return Ok(()) };
+        // A name that is always the same for this file, so that a run cut
+        // short after sending finds the item again. The first may be taken
+        // by an item that has another file here.
+        let shape = Shape::of(&data, self.block());
+        let name = server_names(file, self.extension(), shape.uid(), &hash).find(|n| !self.state.items.contains_key(n)).expect("there is no end of names");
         // If it is taken on the server, its item belongs to this file.
         self.unknown.by_name.insert(name.clone(), file.to_owned());
         let result = self.client.create(self.collection, &name, &data);
@@ -1345,6 +1420,7 @@ impl Run<'_> {
     fn sent(&mut self, name: &str, file: String, (hash, data): (Hash, &[u8]), result: Result<Option<String>>, anew: bool, again: &mut Vec<String>) -> Result<()> {
         match result {
             Ok(etag) => {
+                self.count_on()?;
                 if etag.is_none() {
                     // The server changed it while saving: take its version.
                     again.push(name.to_owned());
@@ -1353,9 +1429,9 @@ impl Run<'_> {
                 self.files.add(&file);
                 let old = self.state.items.get(name);
                 let before = old.map(|k| k.hash).filter(|_| !anew);
-                let tries = old.filter(|k| anew && !k.seen).map_or(1, |k| k.tries.saturating_add(1));
-                self.just_sent.insert(name.to_owned(), before);
-                self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash, uid, seen: false, decided: None, tries, tried: seconds() });
+                let tries = old.filter(|k| anew && !k.seen && k.hash == hash).map_or(1, |k| k.tries.saturating_add(1));
+                self.just_sent.insert(name.to_owned());
+                self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash, uid, seen: false, decided: None, before, tries, tried: seconds() });
                 self.report.sent.push(file);
                 self.done()
             }
@@ -1412,6 +1488,7 @@ impl Run<'_> {
     fn remove_here(&mut self, name: &str) -> Result<()> {
         let known = self.state.items[name].clone();
         self.still_here()?;
+        self.count_on()?;
         match self.place.take_away(&known.file, &known.hash) {
             Ok(Taken::Done) => {
                 self.state.here.count += usize::from(known.decided.is_none());
@@ -1467,6 +1544,7 @@ impl Run<'_> {
     }
 
     fn forget(&mut self, name: &str) -> Result<()> {
+        self.count_on()?;
         if let Some(known) = self.state.items.remove(name) {
             self.files.remove(&known.file);
         }
@@ -1507,31 +1585,41 @@ impl Run<'_> {
     /// The file for an item that is new here.
     fn file_name(&self, name: &str, uid: Option<&str>) -> String {
         let extension = self.extension();
-        let mapped = |file: &str| self.files.has_like(file);
-        let there = |file: &str| self.place.folder.join(file).symlink_metadata().ok().map(|m| m.is_file());
         // A file made here whose item reached the server without this
         // computer learning of it, or from a lost state file. `keep`
         // compares the two.
         let by_uid = uid.and_then(|u| self.unknown.by_uid.get(u));
         let by_name = self.unknown.by_name.get(name).filter(|f| self.unknown.may_be(f, uid));
-        if let Some(file) = by_uid.into_iter().chain(by_name).find(|f| !self.files.has(f)) {
+        // Some servers allow two items with one UID: then the name decides.
+        let by_both = by_name.filter(|f| uid.is_some() && self.unknown.uids.get(*f).map(String::as_str) == uid);
+        if let Some(file) = by_both.into_iter().chain(by_uid).chain(by_name).find(|f| !self.files.has(f)) {
             return file.clone();
         }
-        let safe = safe(stem(name, extension));
-        let marked = |n: usize| {
-            let mark = &hex(&hash(name.as_bytes()))[..12];
-            if n == 0 { format!("{safe}-{mark}.{extension}") } else { format!("{safe}-{mark}-{n}.{extension}") }
-        };
         // Only this very item gets this name, so it is from a lost state.
-        if there(&marked(0)) == Some(true) && !mapped(&marked(0)) && self.unknown.may_be(&marked(0), uid) {
-            return marked(0);
+        let marked = marked(name, extension, 0);
+        if self.there(&marked) == Some(true) && !self.files.has_like(&marked) && self.unknown.may_be(&marked, uid) {
+            return marked;
         }
         // The same name only for the same name: every other one is marked,
         // so that a lost state finds each file's item again.
-        if format!("{safe}.{extension}") == name && !safe.is_empty() && !mapped(name) && there(name).is_none() {
+        let safe = safe(stem(name, extension));
+        if format!("{safe}.{extension}") == name && !safe.is_empty() && self.is_free(name) {
             return name.to_owned();
         }
-        (0..).map(marked).find(|f| !mapped(f) && there(f).is_none()).expect("some number is free")
+        self.marked_name(name)
+    }
+
+    fn marked_name(&self, name: &str) -> String {
+        (0..).map(|n| marked(name, self.extension(), n)).find(|f| self.is_free(f)).expect("some number is free")
+    }
+
+    fn is_free(&self, file: &str) -> bool {
+        !self.files.has_like(file) && self.there(file).is_none()
+    }
+
+    /// Whether something has this name, and whether it is a file.
+    fn there(&self, file: &str) -> Option<bool> {
+        self.place.folder.join(file).symlink_metadata().ok().map(|m| m.is_file())
     }
 }
 
@@ -1571,15 +1659,68 @@ fn safe(stem: &str) -> String {
     safe.trim_start_matches('.').to_owned()
 }
 
-/// The names a file may get on the server: its own, and one for when that
-/// is taken or cannot be used. Both depend on the file's name only.
-fn server_names(file: &str, extension: &str) -> [String; 2] {
-    let other = format!("{}-{}.{extension}", safe(stem(file, extension)), &hex(&hash(format!("here:{file}").as_bytes()))[..16]);
-    let own = if usable_name(file) { file.to_owned() } else { other.clone() };
-    [own, other]
+/// A file name for an item whose own cannot be used or is taken.
+fn marked(name: &str, extension: &str, n: usize) -> String {
+    let (safe, mark) = (safe(stem(name, extension)), &hex(&hash(name.as_bytes()))[..12]);
+    if n == 0 { format!("{safe}-{mark}.{extension}") } else { format!("{safe}-{mark}-{n}.{extension}") }
+}
+
+/// The names a file may get on the server, without end: its own, then others
+/// for when that is taken or cannot be used. They depend only on the file's
+/// name and its UID, or its contents if it has none.
+fn server_names(file: &str, extension: &str, uid: Option<&str>, contents: &Hash) -> impl Iterator<Item = String> {
+    let id = uid.map_or_else(|| hex(contents), str::to_owned);
+    let start = safe(stem(file, extension));
+    let (file, extension) = (file.to_owned(), extension.to_owned());
+    let own = usable_name(&file).then(|| file.clone());
+    own.into_iter().chain((0..).map(move |n: usize| format!("{start}-{}.{extension}", &hex(&hash(format!("here:{n}:{file}:{id}").as_bytes()))[..16])))
+}
+
+/// Whether a time is at most so many seconds ago. One that is still to come
+/// is from a clock that was wrong.
+fn within(time: u64, length: u64) -> bool {
+    seconds().checked_sub(time).is_some_and(|age| age <= length)
+}
+
+/// An item on the server, without its contents.
+struct Peek {
+    name: String,
+    etag: String,
+    uid: Option<String>,
+    hash: Hash,
+}
+
+impl Known {
+    /// The server has the version this computer knows or, if the last one
+    /// sent did not arrive, the one before.
+    fn is_still(&self, item: &Peek) -> bool {
+        !item.etag.is_empty() && (item.hash == self.hash || !self.seen && self.before == Some(item.hash))
+    }
+
+    fn found(&mut self, item: &Peek) {
+        (self.etag, self.hash, self.seen, self.before, self.tries) = (item.etag.clone(), item.hash, true, None, 0);
+    }
+}
+
+/// For each of `these` at most one of `those`, which is taken out: first all
+/// that are surely the same, then those that are likely.
+fn pair<A, B: Copy>(these: &[A], those: &mut Vec<B>, sure: impl Fn(&A, B) -> bool, likely: impl Fn(&A, B) -> bool) -> Vec<Option<B>> {
+    let mut found: Vec<Option<B>> = these.iter().map(|this| those.iter().position(|that| sure(this, *that)).map(|at| those.remove(at))).collect();
+    for (this, found) in these.iter().zip(&mut found) {
+        if found.is_none() {
+            *found = those.iter().position(|that| likely(this, *that)).map(|at| those.remove(at));
+        }
+    }
+    found
 }
 
 impl State {
+    fn look_at_clock(&mut self, now: u64) {
+        let (since, last) = self.clock;
+        let jumped = now.checked_sub(last).is_none_or(|passed| passed > CLOCK_JUMP);
+        self.clock = (if jumped { now } else { since }, now);
+    }
+
     fn removed(&mut self, side: Side) -> &mut Removed {
         match side {
             Side::ThisComputer => &mut self.here,
@@ -1609,6 +1750,7 @@ impl State {
             problems: Vec::new(),
             here: Removed::default(),
             server: Removed::default(),
+            clock: (0, 0),
         }
     }
 
@@ -1638,6 +1780,7 @@ impl State {
         state.left = json["left"].as_array().into_iter().flatten().filter_map(text).collect();
         state.names_removals = json["names_removals"] == true;
         state.last_success = json["last_success"].as_u64();
+        state.clock = (json["clock"]["since"].as_u64().unwrap_or(0), json["clock"]["last"].as_u64().unwrap_or(0));
         state.last_error = text(&json["last_error"]["code"]).zip(json["last_error"]["at"].as_u64());
         let asked = &json["question"];
         let side = match asked["side"].as_str() {
@@ -1665,14 +1808,15 @@ impl State {
             if file.contains('/') || file.starts_with('.') || file.is_empty() || !files.insert(file.clone()) {
                 return Err(BROKEN);
             }
-            let hash = text(&item["sha256"]).and_then(|h| Fingerprint::parse(&h)).ok_or(BROKEN)?.0;
+            let hash = |v: &Value| text(v).and_then(|h| Fingerprint::parse(&h)).map(|h| h.0);
+            let (hash, before) = (hash(&item["sha256"]).ok_or(BROKEN)?, hash(&item["before"]));
             let decided = match item["decided"].as_str() {
                 Some("remove-here") => Some(Decided::Remove(Side::ThisComputer)),
                 Some("remove-there") => Some(Decided::Remove(Side::Server)),
                 Some("restore") => Some(Decided::Restore),
                 _ => None,
             };
-            let known = Known { file, etag: text(&item["etag"]).ok_or(BROKEN)?, hash, uid: text(&item["uid"]), seen: item["seen"] != false, decided, tries: item["tries"].as_u64().map_or(0, |n| n.min(1000) as u32), tried: item["tried"].as_u64().unwrap_or(0) };
+            let known = Known { file, etag: text(&item["etag"]).ok_or(BROKEN)?, hash, uid: text(&item["uid"]), seen: item["seen"] != false, decided, before, tries: item["tries"].as_u64().map_or(0, |n| n.min(1000) as u32), tried: item["tried"].as_u64().unwrap_or(0) };
             state.items.insert(name.clone(), known);
         }
         Ok(state)
@@ -1688,6 +1832,9 @@ impl State {
                 row["seen"] = false.into();
                 row["tries"] = k.tries.into();
                 row["tried"] = k.tried.into();
+                if let Some(before) = &k.before {
+                    row["before"] = hex(before).into();
+                }
             }
             match k.decided {
                 None => {}
@@ -1712,6 +1859,7 @@ impl State {
             "left": self.left,
             "names_removals": self.names_removals,
             "last_success": self.last_success,
+            "clock": { "since": self.clock.0, "last": self.clock.1 },
             "last_error": error,
             "question": question,
             "problems": problems,
@@ -1736,8 +1884,11 @@ mod tests {
 
     #[test]
     fn names_for_the_server() {
-        assert_eq!(server_names("Team lunch.ics", "ics")[0], "Team lunch.ics");
-        let [first, second] = server_names("a\u{1}b.ics", "ics");
-        assert!(first == second && usable_name(&first) && first.starts_with("a_b-"));
+        let names = |file, uid| server_names(file, "ics", uid, &[0; 32]).take(3).collect::<Vec<_>>();
+        let lunch = names("Team lunch.ics", Some("a"));
+        assert_eq!(lunch[0], "Team lunch.ics");
+        assert!(lunch[1] != lunch[2] && lunch[1] != names("Team lunch.ics", Some("b"))[1] && lunch[1] != names("Team lunch.ics", None)[1]);
+        let odd = names("a\u{1}b.ics", Some("a"));
+        assert!(odd.iter().all(|n| usable_name(n) && n.starts_with("a_b-")));
     }
 }

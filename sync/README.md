@@ -31,11 +31,11 @@ The state (sync token, tags, a hash of each file, and what was decided about it)
 What goes where:
 
 - A change on one side goes to the other. A change wins over a removal.
-- An item is known by its UID as well as by its name. A renamed file stays the same item, a server may give an item a name of its own, and two different items with one file name stay two.
+- An item is known by its UID as well as by its name. A renamed file stays the same item, also when files exchange their names. A server may give items names of its own, or new names later. Two different items with one file name stay two. Another item saved over a file removes the item that was there, and counts as a removal.
 - Changed on both sides: the folder gets the server's version, and this computer's is kept as a copy until `settle` is called (this one, the server's, or both).
 - A removal on the server moves the file here to a folder beside the state, where it stays for thirty days (`removed_files`, `put_back`).
 - Every version that a sync replaces here is kept for thirty days too (`replaced_files`). Nothing is deleted because the server is thought to have it: a server can be restored from a backup and lose it again.
-- An item counts as saved only when the server was seen to have it. Until then it is never removed here. An item the server says it takes and never has is sent five times, then once a day.
+- An item counts as saved only when the server was seen to have it. Until then it is never removed here. An item the server says it takes and never has is sent five times, then once a day (without a UID, five times only).
 
 What needs an answer first; until then nothing is done:
 
@@ -51,6 +51,8 @@ On the disk:
 - Local edits are found by content, not by time. Line ends do not count.
 - `status`, `conflicts` and `removed_files` read what is stored and contact nobody. `stop_syncing` takes a collection out of sync and never leads to removals on the server. What is kept beside the state then stays until `delete_copies` is called.
 
+A run that changes nothing writes nothing to the folder. After the computer's clock jumped, the thirty days start again.
+
 Not there yet: files and photos, making or renaming calendars, and a push from the server when something changes.
 
 ## What servers really do
@@ -61,6 +63,7 @@ Not there yet: files and photos, making or renaming calendars, and a push from t
 - Nextcloud and Radicale refuse a second item with the same UID (409).
 - Nextcloud takes a file with several contacts as one item; Radicale refuses it (400). This library does not send one.
 - Radicale changes the order of lines when it saves.
+- A server whose tags only count can use a tag again after it was restored from a backup, for other contents. This library does not notice that; the next change of the item puts it right.
 
 ## For programs that use it
 

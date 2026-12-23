@@ -292,17 +292,15 @@ impl Place {
     }
 
     /// Deletes files that were removed or replaced longer than `age` seconds
-    /// ago.
-    pub fn forget_old(&self, age: u64) {
+    /// ago. Before `since` the clock may have been wrong, so such times count
+    /// from then, as do times still to come.
+    pub fn forget_old(&self, age: u64, since: u64) {
         let now = seconds();
         for base in [&self.removed, &self.replaced] {
             for group in fs::read_dir(base).into_iter().flatten().flatten() {
-                let name = group.file_name();
-                let Some((at, rest)) = name.to_str().and_then(|n| Some((removed_at(n)?, n.split_once('-')?.1))) else { continue };
-                if at < CLOCK_IS_SET && now >= CLOCK_IS_SET {
-                    // The clock was wrong then: count from now.
-                    let _ = fs::rename(group.path(), base.join(format!("{now}-{rest}")));
-                } else if now.saturating_sub(at) > age {
+                let Some(at) = group.file_name().to_str().and_then(removed_at) else { continue };
+                let from = if at > now { since } else { at.max(since) };
+                if now.saturating_sub(from) > age {
                     let _ = fs::remove_dir_all(group.path());
                 }
             }
@@ -379,9 +377,6 @@ impl Place {
         Ok(copy)
     }
 }
-
-/// Any earlier time (2020) is from a computer whose clock was not set.
-const CLOCK_IS_SET: u64 = 1_577_836_800;
 
 /// The ending for a file whose name is not known any more.
 fn extension(path: &Path) -> &'static str {
@@ -620,10 +615,14 @@ mod tests {
 
             let group = fs::read_dir(&place.removed).unwrap().next().unwrap().unwrap().path();
             assert_eq!(fs::read(group.join("a.ics")).unwrap(), b"three");
-            // From a time before the clock was set: not deleted at once.
-            fs::rename(group, place.removed.join("100-aa")).unwrap();
-            place.forget_old(60);
-            assert_eq!(fs::read_dir(&place.removed).unwrap().count(), 1);
+            // From a time when the clock was wrong: not deleted at once.
+            for (at, since, left) in [(100, seconds() - 50, 1), (seconds() + 9000, seconds() - 50, 1), (seconds() - 50, 0, 1), (seconds() + 9000, seconds() - 70, 0), (seconds() - 70, seconds() - 70, 0)] {
+                let _ = fs::remove_dir_all(&place.removed);
+                private_folder(&place.removed.join("0-aa")).unwrap();
+                fs::rename(place.removed.join("0-aa"), place.removed.join(format!("{at}-aa"))).unwrap();
+                place.forget_old(60, since);
+                assert_eq!(fs::read_dir(&place.removed).unwrap().count(), left);
+            }
 
             std::os::unix::fs::symlink("elsewhere", &file).unwrap();
             assert!(matches!(place.put("a.ics", Fill::Bytes(b"four"), &[]).unwrap(), Put::NotAFile));
