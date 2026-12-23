@@ -34,6 +34,7 @@ Tried with Nextcloud 34:
 - It checks `If-Match` for sending, moving and removing a file. For a folder it answers 412 whatever the tag is, right or wrong; the `If` header is no better.
 - A move keeps a file's tag and number. Removing goes to the trash.
 - A folder's tag changes when something deep inside it does. Plain WebDAV servers do not do this, so their folders are all listed each time.
+- Pieces of a file go into a folder under `uploads` and are then moved to their place. `If-Match` is about the pieces there; `If: <address> (["tag"])` guards the file. A wrong total is refused (400), and pieces that arrived can be listed after a break.
 - Names it refuses: with a backslash or a line break and those ending in `.part` (400), `.htaccess` (500).
 
 ## Steps
@@ -49,5 +50,5 @@ Tried with Nextcloud 34:
   - [x] Against real Nextcloud.
 - [x] 6. Renames and moves on both sides. (`moves.rs`. What is in doubt is removed and sent again.)
 - [x] 7. Room: the limit for kept versions, a full disk, a full server. (`room.rs`, tried on a real disk of 20 MB.)
-- [ ] 8. Large files in pieces, which go on where they stopped.
+- [x] 8. Large files in pieces, which go on where they stopped, in both directions.
 - [ ] 9. Tests at random against both real servers, then an independent review.

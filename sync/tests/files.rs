@@ -43,6 +43,17 @@ struct Data {
     /// A plain server: no numbers, and a folder's tag tells only of what is
     /// directly in it.
     plain: bool,
+    /// Has the addresses of a Nextcloud, and takes files in pieces.
+    pieces: bool,
+    sessions: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    /// Has the addresses, but takes no pieces.
+    no_uploads: bool,
+    /// Breaks off after so many bytes of a file, so many times.
+    cuts: Option<(usize, u32)>,
+    /// Knows nothing of parts of a file.
+    no_ranges: bool,
+    /// Asked for a part, gives the whole and calls it one.
+    wrong_range: bool,
     /// Refuses files larger than this: there is no more room.
     quota: Option<usize>,
     /// Gives no tag for what is sent.
@@ -168,7 +179,13 @@ fn one(stream: TcpStream, data: &mut Data) {
     }
     let mut words = first.split(' ');
     let (method, path) = (words.next().unwrap(), words.next().unwrap());
-    let path = decode(path.strip_prefix("/files/").unwrap()).trim_end_matches('/').to_owned();
+    if let Some(path) = path.strip_prefix("/dav/uploads/anna/") {
+        let (status, headers, answer) = piece(data, method, path.trim_end_matches('/'), &header, body);
+        let _ = write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{answer}", answer.len());
+        return;
+    }
+    let top = if data.pieces { "/dav/files/anna/" } else { "/files/" };
+    let path = decode(path.strip_prefix(top).unwrap()).trim_end_matches('/').to_owned();
     let request = format!("{method} {path}");
     data.log.push(request.clone());
     if let Some((_, hook)) = data.hook.take_if(|(at, _)| request.starts_with(at.as_str())) {
@@ -187,13 +204,29 @@ fn one(stream: TcpStream, data: &mut Data) {
                 };
                 let number = |p: &str| if data.plain { String::new() } else { format!("<o:fileid xmlns:o=\"http://owncloud.org/ns\">{}</o:fileid>", data.ids[p]) };
                 let inside: String = data.things.iter().filter(|(p, _)| **p == path || !p.is_empty() && split(p).0 == path).map(|(p, t)| entry(p, t).replace("</d:prop>", &format!("{}</d:prop>", number(p)))).collect();
-                (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}</d:multistatus>"#, inside.replace("/files//", "/files/")).into_bytes())
+                (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}</d:multistatus>"#, inside.replace("/files//", "/files/").replace("/files/", top)).into_bytes())
             }
             _ => nothing(404),
         },
         _ if header("if-match").is_some_and(|m| Some(m) != tag) || header("if-none-match").is_some() && data.things.contains_key(&path) => nothing(412),
         "GET" => match data.things.get(&path) {
-            Some(Thing::File(n, contents)) => (200, format!("ETag: \"{n}\"\r\n"), contents.clone()),
+            Some(Thing::File(n, contents)) => {
+                let from = header("range").filter(|_| !data.no_ranges).map_or(0, |r| r.trim_start_matches("bytes=").trim_end_matches('-').parse().unwrap());
+                let wrong = data.wrong_range && from > 0;
+                let from = if wrong { 0 } else { from };
+                let (status, range) = if from > 0 || wrong { (206, format!("Content-Range: bytes {from}-{}/{}\r\n", contents.len() - 1, contents.len())) } else { (200, String::new()) };
+                let rest = contents[from..].to_vec();
+                if from > 0 {
+                    data.log.push(format!("from {from}"));
+                }
+                if let Some((after, times)) = data.cuts.take_if(|(after, _)| rest.len() > *after) {
+                    data.cuts = (times > 1).then_some((after, times - 1));
+                    let _ = write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nETag: \"{n}\"\r\n{range}\r\n", rest.len());
+                    let _ = reader.get_mut().write_all(&rest[..after]);
+                    return;
+                }
+                (status, format!("ETag: \"{n}\"\r\n{range}"), rest)
+            }
             _ => nothing(404),
         },
         "PUT" if !folder_there => nothing(409),
@@ -214,7 +247,7 @@ fn one(stream: TcpStream, data: &mut Data) {
         }
         "MOVE" => {
             let to = header("destination").unwrap();
-            let to = decode(to.split_once("/files/").unwrap().1).trim_end_matches('/').to_owned();
+            let to = decode(to.split_once(top).unwrap().1).trim_end_matches('/').to_owned();
             if !data.things.contains_key(&path) {
                 nothing(404)
             } else if data.things.contains_key(&to) {
@@ -235,6 +268,64 @@ fn one(stream: TcpStream, data: &mut Data) {
     };
     let _ = write!(reader.get_mut(), "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n", answer.len());
     let _ = reader.get_mut().write_all(&answer);
+}
+
+/// Nextcloud's folders for pieces.
+fn piece(data: &mut Data, method: &str, path: &str, header: &dyn Fn(&str) -> Option<String>, body: Vec<u8>) -> (u16, String, String) {
+    let (session, name) = path.split_once('/').unwrap_or((path, ""));
+    data.log.push(format!("{method} piece {name}"));
+    let nothing = |status: u16| (status, String::new(), String::new());
+    if !data.pieces || data.no_uploads {
+        return nothing(404);
+    }
+    assert!(method == "PROPFIND" || method == "DELETE" || header("destination").is_some());
+    if let Some((_, hook)) = data.hook.take_if(|(at, _)| data.log.last().unwrap().starts_with(at.as_str())) {
+        hook(data);
+    }
+    match (method, data.sessions.get_mut(session)) {
+        ("MKCOL", None) => {
+            data.sessions.insert(session.into(), BTreeMap::new());
+            nothing(201)
+        }
+        ("DELETE", Some(_)) => {
+            data.sessions.remove(session);
+            nothing(204)
+        }
+        (_, None) => nothing(404),
+        ("PROPFIND", Some(pieces)) => {
+            let entry = |name: &str, inner: &str| format!("<d:response><d:href>/dav/uploads/anna/{session}/{name}</d:href><d:propstat><d:prop>{inner}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
+            let all: String = pieces.iter().map(|(name, p)| entry(name, &format!("<d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>", p.len()))).collect();
+            (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}{all}</d:multistatus>"#, entry("", "<d:resourcetype><d:collection/></d:resourcetype>")))
+        }
+        ("PUT", Some(pieces)) if data.quota.is_some_and(|q| pieces.values().map(Vec::len).sum::<usize>() + body.len() > q) => nothing(507),
+        ("PUT", Some(pieces)) => {
+            pieces.insert(name.into(), body);
+            nothing(201)
+        }
+        ("MOVE", Some(pieces)) => {
+            let contents = pieces.values().flatten().copied().collect::<Vec<u8>>();
+            let to = header("destination").unwrap();
+            let to_path = decode(to.split_once("/dav/files/anna/").unwrap().1);
+            let tag = data.things.get(&to_path).and_then(|t| if let Thing::File(n, _) = t { Some(format!("\"{n}\"")) } else { None });
+            let fits = match header("if") {
+                Some(only) => tag.is_some_and(|tag| only == format!("<{to}> ([{tag}])")),
+                None => header("overwrite").as_deref() == Some("F") && !data.things.contains_key(&to_path),
+            };
+            if header("oc-total-length").unwrap() != contents.len().to_string() {
+                nothing(400)
+            } else if !fits {
+                nothing(412)
+            } else if !matches!(data.things.get(split(&to_path).0), Some(Thing::Folder(_))) {
+                nothing(409)
+            } else {
+                data.sessions.remove(session);
+                data.put(&to_path, &contents);
+                let Thing::File(n, _) = data.things[&to_path] else { panic!() };
+                (201, format!("ETag: \"{n}\"\r\n"), String::new())
+            }
+        }
+        _ => nothing(405),
+    }
 }
 
 struct Computer {
@@ -1387,4 +1478,172 @@ fn a_version_only_this_computer_had() {
     a.sync();
     let marked: Vec<(String, bool)> = replaced_files(&a.state()).unwrap().into_iter().map(|r| (fs::read_to_string(&r.copy).unwrap(), r.copy.parent().unwrap().to_str().unwrap().ends_with("-mine"))).collect();
     assert_eq!(marked.iter().filter(|m| m.1).map(|m| m.0.as_str()).collect::<Vec<_>>(), ["mine"], "{marked:?}");
+}
+
+/// A Nextcloud, and a computer that sends pieces of 1,000 bytes.
+fn with_pieces(files: &[&str]) -> (Shared, Computer) {
+    let (data, mut a) = start(files);
+    data.lock().unwrap().pieces = true;
+    a.remote = a.remote.replace("/files/", "/dav/files/anna/");
+    let options = Options { allow_plain_http_to_this_computer: true, piece: 1000, ..Options::default() };
+    a.client = Client::new(&a.remote, "anna", &Secret::new("only-for-the-testbed"), options).unwrap();
+    a.sync();
+    (data, a)
+}
+
+fn large(size: usize, start: u32) -> String {
+    (start..).map(|n| format!("{n} ")).flat_map(|s| s.chars().collect::<Vec<_>>()).take(size).collect()
+}
+
+fn log_of(data: &Shared, what: &str) -> Vec<String> {
+    std::mem::take(&mut data.lock().unwrap().log).into_iter().filter(|l| l.contains(what)).collect()
+}
+
+#[test]
+fn a_large_file_goes_in_pieces() {
+    let (data, a) = with_pieces(&["x/small", "k1", "k2"]);
+    for (round, size) in [(0, 3500), (1, 3000), (2, 1001)] {
+        a.write("x/large", &large(size, round));
+        a.write("x/small", &large(1000, round));
+        data.lock().unwrap().log.clear();
+        assert_eq!(a.sync().sent, ["x/large", "x/small"]);
+        assert_eq!(log_of(&data, "PUT").len(), size.div_ceil(1000) + 1);
+        quiet(&data, &a);
+        assert!(data.lock().unwrap().sessions.is_empty());
+    }
+}
+
+/// The connection breaks at every request in turn. What arrived is not sent
+/// again.
+#[test]
+fn sending_goes_on_where_it_stopped() {
+    let mut most = 0;
+    for after in 1..12 {
+        let (data, a) = with_pieces(&["x"]);
+        a.write("large", &large(4500, 7));
+        data.lock().unwrap().log.clear();
+        data.lock().unwrap().requests_left = Some(after);
+        let broke = a.sync_with(Answer::None).is_err();
+        data.lock().unwrap().requests_left = None;
+        a.sync();
+        quiet(&data, &a);
+        assert_eq!(a.read("large"), large(4500, 7));
+        let sent = log_of(&data, "PUT piece").len();
+        assert_eq!(sent, 5, "after {after}");
+        most += usize::from(broke);
+        // It is known by its true contents: the same again is no change.
+        a.write("large", &large(4500, 7));
+        assert_eq!(a.sync(), Report::default());
+        assert!(a.kept("conflicts").is_empty());
+    }
+    assert!(most > 7);
+}
+
+#[test]
+fn a_large_file_that_changes_while_it_is_sent() {
+    // Here: nothing of the mixture arrives.
+    let (data, a) = with_pieces(&["x"]);
+    a.write("large", &large(4500, 1));
+    let file = a.file("large");
+    data.lock().unwrap().hook = Some(("PUT piece 00003".into(), Box::new(move |_| fs::write(file, large(4500, 5000)).unwrap())));
+    let report = a.sync();
+    assert_eq!(report.problems, [Problem { file: "large".into(), reason: ProblemReason::ChangedMeanwhile }]);
+    assert!(!data.lock().unwrap().things.contains_key("large"));
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!(a.read("large"), large(4500, 5000));
+    // Between two runs: the old pieces are not used.
+    a.write("large", &large(4500, 9000));
+    data.lock().unwrap().requests_left = Some(5);
+    assert!(a.sync_with(Answer::None).is_err());
+    data.lock().unwrap().requests_left = None;
+    a.write("large", &large(4500, 20000));
+    a.sync();
+    quiet(&data, &a);
+    // There: ours becomes a conflict.
+    a.write("large", &large(4500, 30000));
+    data.lock().unwrap().hook = Some(("MOVE piece".into(), Box::new(|d| d.put("large", b"quicker"))));
+    a.sync();
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!((a.read("large"), a.kept("conflicts")["large"].len()), ("quicker".into(), 4500));
+}
+
+/// A piece of which only a part arrived is sent once more, and pieces do
+/// not take the room of a server that is full.
+#[test]
+fn half_a_piece_and_a_full_server() {
+    let (data, a) = with_pieces(&["x"]);
+    a.write("large", &large(4500, 1));
+    data.lock().unwrap().hook = Some(("PUT piece 00004".into(), Box::new(|d| d.requests_left = Some(0))));
+    assert!(a.sync_with(Answer::None).is_err());
+    data.lock().unwrap().requests_left = None;
+    data.lock().unwrap().sessions.values_mut().next().unwrap().get_mut("00002").unwrap().truncate(10);
+    a.sync();
+    quiet(&data, &a);
+    a.write("large", &large(6000, 50));
+    data.lock().unwrap().quota = Some(3000);
+    assert_eq!(a.sync_with(Answer::None), Err(Error::ServerFull));
+    assert!(data.lock().unwrap().sessions.is_empty());
+}
+
+#[test]
+fn a_server_without_pieces() {
+    let (plain, mut b) = start(&["x"]);
+    b.client = Client::new(&b.remote, "anna", &Secret::new("only-for-the-testbed"), Options { allow_plain_http_to_this_computer: true, piece: 1000, ..Options::default() }).unwrap();
+    b.write("large", &large(4500, 1));
+    b.sync();
+    quiet(&plain, &b);
+    let (data, a) = with_pieces(&["x"]);
+    data.lock().unwrap().no_uploads = true;
+    a.write("large", &large(4500, 1));
+    a.sync();
+    quiet(&data, &a);
+}
+
+#[test]
+fn getting_goes_on_where_it_stopped() {
+    for (case, asks) in [("the same", "from 2500"), ("changed", ""), ("no ranges", ""), ("wrong part", ""), ("short file", ""), ("longer", "from 2500")] {
+        let (data, a) = with_pieces(&["x/a"]);
+        data.lock().unwrap().put("x/large", large(6000, 1).as_bytes());
+        data.lock().unwrap().cuts = Some((2500, 1));
+        data.lock().unwrap().log.clear();
+        assert!(matches!(a.sync_with(Answer::None), Err(Error::Unreachable { .. })));
+        let [part] = &a.hidden()[..] else { panic!("{:?}", a.hidden()) };
+        assert_eq!(fs::metadata(a.file(part)).unwrap().len(), 2500);
+        let mut to = large(6000, 1);
+        match case {
+            "changed" => {
+                to = large(6000, 100);
+                data.lock().unwrap().put("x/large", to.as_bytes());
+            }
+            "no ranges" => data.lock().unwrap().no_ranges = true,
+            "wrong part" => data.lock().unwrap().wrong_range = true,
+            // As when the power went before all of it was safe.
+            "longer" => fs::write(a.file(part), large(2500, 1) + "never safe").unwrap(),
+            "short file" => fs::write(a.file(part), "short").unwrap(),
+            _ => {}
+        }
+        a.sync();
+        assert_eq!(a.read("x/large"), to, "{case}");
+        assert_eq!(log_of(&data, "from").concat(), asks, "{case}");
+        quiet(&data, &a);
+    }
+    // Broken again and again.
+    let (data, a) = with_pieces(&["x"]);
+    data.lock().unwrap().put("large", large(9000, 1).as_bytes());
+    data.lock().unwrap().cuts = Some((2000, 4));
+    for _ in 0..4 {
+        assert!(a.sync_with(Answer::None).is_err());
+    }
+    a.sync();
+    assert_eq!(log_of(&data, "from"), ["from 2000", "from 4000", "from 6000", "from 8000"]);
+    quiet(&data, &a);
+    // Not wanted any more: no half stays.
+    data.lock().unwrap().put("other", large(9000, 1).as_bytes());
+    data.lock().unwrap().cuts = Some((2000, 1));
+    assert!(a.sync_with(Answer::None).is_err());
+    data.lock().unwrap().remove("other");
+    a.sync();
+    quiet(&data, &a);
 }

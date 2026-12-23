@@ -607,7 +607,7 @@ pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec
     // Files on their way stay hidden otherwise. In another folder they are
     // not ours.
     if ours || no_folder_known {
-        let _ = place.recover(&known.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect::<Vec<_>>());
+        let _ = place.recover(&known.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect::<Vec<_>>(), &[]);
     }
     // One that could not be put back.
     left.extend(entries(folder)?.into_iter().map(|e| e.0).filter(|n| n.starts_with(".hewn-sync-") && (ours || no_folder_known)));
@@ -1044,7 +1044,7 @@ impl Run<'_> {
             other => other?,
         };
         let known: Vec<(&str, Hash, bool)> = self.state.items.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect();
-        self.place.recover(&known)?;
+        self.place.recover(&known, &[])?;
         Ok(held)
     }
 

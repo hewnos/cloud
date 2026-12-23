@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -22,13 +22,13 @@ use sha2::{Digest, Sha256};
 
 use crate::dav::Client;
 use crate::error::{Error, Result, Side};
-use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, parent, seconds, sync_folder_entry, write_mark};
+use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, hex, parent, seconds, sync_folder_entry, write_mark};
 use crate::folder::{Answer, Conflict, KEEP_REMOVED, LastError, Problem, ProblemReason, Question, Report, Status, StoredProblem, about_one_item, clock_after, collection_id, lock, new_id, remove_own, server_problem, unusual, within};
 use crate::http::Cancel;
 use crate::moves::{Move, moves};
 use crate::plan::{Act, Plan, Step, There, Trouble, plan};
 use crate::room::{Disk, make_room, same_disk};
-use crate::storage::{Entry, EntryType, Only};
+use crate::storage::{Entry, EntryType, Large, Only};
 use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, look_around, passing, usable_here};
 
 /// How often a run starts over by itself.
@@ -88,6 +88,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
     run.tree.set_note("problems", problems.into());
     // After any trouble the next run looks for files between two places.
     if result.is_ok() && run.undone.is_empty() {
+        run.drop_partial();
         run.tree.set_note("busy", Value::Null);
     }
     let saved = run.save();
@@ -164,7 +165,8 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
     }
     if any {
         let known: Vec<(&str, Hash, bool)> = number.into_iter().flat_map(|n| tree.inside(n)).filter_map(|(name, n)| if let What::File { hash, seen, .. } = tree.get(n)?.what { Some((name, hash, seen)) } else { None }).collect();
-        room.place.recover(&known)?;
+        let partial: Vec<String> = tree.note("partial").as_array().into_iter().flatten().filter_map(|p| p["part"].as_str().map(str::to_owned)).collect();
+        room.place.recover(&known, &partial)?;
         room.place.settle_down()?;
     }
     drop(room);
@@ -843,16 +845,24 @@ impl Run<'_> {
             return Ok(());
         }
         let from = self.client.below(&self.remote, folder)?;
-        self.parts += 1;
-        let part = format!(".hewn-sync.{}.part", self.parts);
+        // One that a broken connection cut off goes on from there.
+        let begun = self.take_partial(&step.path, &entry);
+        let part = begun.as_ref().map_or_else(|| {
+            self.parts += 1;
+            format!(".hewn-sync.{}.part", self.parts)
+        }, |(part, _)| part.clone());
         let made = self.room(folder).and_then(|room| {
             let path = room.place.folder.join(&part);
+            if begun.is_some() {
+                let file = OpenOptions::new().read(true).write(true).custom_flags(OFlags::NOFOLLOW.bits() as i32).open(&path)?;
+                return Ok((path, file));
+            }
             let _ = fs::remove_file(&path);
             // A file keeps its permissions over versions.
             let mode = room.place.folder.join(name).symlink_metadata().ok().filter(fs::Metadata::is_file).map(|m| m.mode() & 0o777);
             // Never more open than the old one, not even for a moment. The
             // rest is as the disk allows: some have no permissions at all.
-            let file = OpenOptions::new().write(true).create_new(true).mode(mode.unwrap_or(0o666)).open(&path)?;
+            let file = OpenOptions::new().read(true).write(true).create_new(true).mode(mode.unwrap_or(0o666)).open(&path)?;
             if let Some(mode) = mode {
                 let _ = file.set_permissions(Permissions::from_mode(mode));
             }
@@ -860,18 +870,35 @@ impl Run<'_> {
         });
         let (path, file) = match made {
             Ok(made) => made,
+            // The half file is gone: from the start, the next time.
+            Err(_) if begun.is_some() => return self.raced(&step.path),
             Err(e) => return self.disk(&step.path, &e),
         };
         let mut to = Counted { file: &file, sha: Sha256::new(), size: 0 };
-        let got = self.client.get_file(&from, &entry, &mut to);
+        let mut got = Ok(());
+        let mut whole = begun.is_none();
+        if let Some((_, length)) = begun {
+            self.client.options().cancel.check()?;
+            got = to.go_on(length, &self.client.options().cancel).map_err(Error::from).and_then(|()| self.client.get_rest(&from, &entry, length, &mut to));
+            // The server cannot, or the half file is not what it was.
+            whole = matches!(got, Err(Error::BadAnswer(_) | Error::Status(_) | Error::Disk(ErrorKind::UnexpectedEof)));
+        }
+        if whole {
+            got = to.start_over().map_err(Error::from).and_then(|()| self.client.get_file(&from, &entry, &mut to));
+        }
         let (hash, size) = (Hash::from(to.sha.finalize()), to.size);
         if let Err(e) = got {
+            if self.keep_partial(&step.path, &entry, &file, &part, size, &e) {
+                return self.refused(&step.path, e);
+            }
             let _ = fs::remove_file(&path);
             // Somebody else was faster to fill the disk.
             return if is_full(&e) {
                 self.no_room_here(&step.path);
                 Ok(())
-            } else { self.refused(&step.path, e) };
+            } else {
+                self.refused(&step.path, e)
+            };
         }
         if let Some(time) = entry.modified {
             let _ = file.set_modified(time);
@@ -883,6 +910,48 @@ impl Run<'_> {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// The half of a large file that came in an earlier run, if it is still
+    /// the same version: its name, and how much of it is safely there.
+    fn take_partial(&mut self, path: &str, entry: &Entry) -> Option<(String, u64)> {
+        let mut all = self.tree.note("partial").as_array().cloned()?;
+        let at = all.iter().position(|p| p["file"] == path)?;
+        let its = all.swap_remove(at);
+        self.tree.set_note("partial", if all.is_empty() { Value::Null } else { all.into() });
+        let part = its["part"].as_str()?.to_owned();
+        if entry.etag.is_some() && its["etag"].as_str() == entry.etag.as_deref() {
+            return Some((part, its["length"].as_u64()?));
+        }
+        let room = self.room(split(path).0).ok()?;
+        let _ = fs::remove_file(room.place.folder.join(part));
+        None
+    }
+
+    /// Keeps what came of a large file when the connection broke. Only what
+    /// is safely on the disk counts: after a power cut nobody would see
+    /// that something in the middle is missing.
+    fn keep_partial(&mut self, path: &str, entry: &Entry, file: &File, part: &str, size: u64, e: &Error) -> bool {
+        let broken = matches!(e, Error::Unreachable { .. } | Error::TimedOut { .. } | Error::Busy { .. } | Error::Cancelled);
+        if !broken || size < self.client.options().piece || entry.etag.is_none() || file.sync_all().is_err() {
+            return false;
+        }
+        let mut all = self.tree.note("partial").as_array().cloned().unwrap_or_default();
+        all.push(json!({ "file": path, "etag": entry.etag, "part": part, "length": size }));
+        self.tree.set_note("partial", all.into());
+        true
+    }
+
+    /// Nobody waits for these halves any more.
+    fn drop_partial(&mut self) {
+        for its in self.tree.note("partial").as_array().cloned().into_iter().flatten() {
+            if let (Some(path), Some(part)) = (its["file"].as_str(), its["part"].as_str())
+                && let Ok(room) = self.room(split(path).0)
+            {
+                let _ = fs::remove_file(room.place.folder.join(part));
+            }
+        }
+        self.tree.set_note("partial", Value::Null);
     }
 
     /// Puts all files that came into their places.
@@ -968,14 +1037,35 @@ impl Run<'_> {
             return Ok(());
         }
         let to = self.client.below(&self.remote, folder)?;
-        let (etag, hash) = match self.client.send_file(&to, name, only, &file, size, before.modified().ok()) {
+        let modified = before.modified().ok();
+        let sent = if size > self.client.options().piece {
+            // Another name for any other version here or there, and for any
+            // other computer.
+            let stamp = Stamp::of(&before);
+            let session = format!("hewn-{}", &hex(&Sha256::digest(format!("{} {} {only:?} {stamp:?}", self.tree.note("folder")[0], step.path)).into())[..32]);
+            let same = || file.metadata().is_ok_and(|m| Stamp::of(&m) == stamp);
+            match self.client.send_in_pieces(&to, name, only, &Large { file: &file, size, modified, session: &session, same: &same }) {
+                Ok(None) => self.client.send_file(&to, name, only, &file, size, modified),
+                Ok(Some(sent)) => Ok(sent),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.client.send_file(&to, name, only, &file, size, modified)
+        };
+        let (etag, hash) = match sent {
             Ok(sent) => sent,
             Err(Error::ServerFull) => {
                 self.too_large_there = Some(size);
                 self.fail(&step.path, ProblemReason::Server(Error::ServerFull));
                 return Ok(());
             }
-            // Made shorter while it was sent.
+            // Made shorter while it was sent, or changed before all pieces
+            // were there.
+            Err(Error::Disk(ErrorKind::UnexpectedEof)) if size > self.client.options().piece => {
+                // Not at once again: it may be written all the time.
+                self.fail(&step.path, ProblemReason::ChangedMeanwhile);
+                return Ok(());
+            }
             Err(Error::Disk(ErrorKind::UnexpectedEof)) => return self.raced(&step.path),
             Err(e) => return self.refused(&step.path, e),
         };
@@ -1126,6 +1216,41 @@ struct Counted<'a> {
     file: &'a File,
     sha: Sha256,
     size: u64,
+}
+
+impl Counted<'_> {
+    /// Adds up the half that is there and goes on behind it.
+    fn go_on(&mut self, length: u64, cancel: &Cancel) -> std::io::Result<()> {
+        let mut file = self.file;
+        if file.metadata()?.len() < length {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        // What came later was not safe on the disk.
+        file.set_len(length)?;
+        file.rewind()?;
+        let mut piece = vec![0; 256 << 10];
+        while self.size < length {
+            if cancel.check().is_err() {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            match file.read(&mut piece)? {
+                0 => return Err(ErrorKind::UnexpectedEof.into()),
+                n => {
+                    self.sha.update(&piece[..n]);
+                    self.size += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_over(&mut self) -> std::io::Result<()> {
+        let mut file = self.file;
+        file.set_len(0)?;
+        file.rewind()?;
+        (self.sha, self.size) = (Sha256::new(), 0);
+        Ok(())
+    }
 }
 
 impl Write for Counted<'_> {

@@ -289,7 +289,9 @@ impl Place {
     /// files' names and contents, and whether the server was seen to have
     /// them. It may be empty after the state was lost, so nothing here rests
     /// on it alone. What cannot be read stays where it is.
-    pub fn recover(&self, known: &[(&str, Hash, bool)]) -> io::Result<()> {
+    ///
+    /// `partial`: half files that a later run goes on with.
+    pub fn recover(&self, known: &[(&str, Hash, bool)], partial: &[String]) -> io::Result<()> {
         let entries = match fs::read_dir(&self.folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             other => other?,
@@ -298,6 +300,9 @@ impl Place {
         let own = if self.exact { ".hewn-sync" } else { "." };
         for name in &names {
             let path = self.folder.join(name);
+            if partial.contains(name) {
+                continue;
+            }
             if name == PART || name.starts_with(".hewn-sync.") && name.ends_with(".part") {
                 let _ = fs::remove_file(&path);
                 continue;
@@ -848,7 +853,7 @@ mod tests {
         place.throw_away(all.pop().unwrap());
         assert!(matches!(place.put("b.ics", Fill::Ready(all.pop().unwrap()), &[], false).unwrap(), Put::Done));
         assert_eq!(fs::read(place.folder.join("b.ics")).unwrap(), b"two");
-        place.recover(&[]).unwrap();
+        place.recover(&[], &[]).unwrap();
         assert_eq!(left(), ["b.ics"]);
         assert!(!place.replaced.exists() && !place.conflicts.exists());
         // The third cannot be written.
@@ -911,7 +916,7 @@ mod tests {
         assert!(copy.starts_with(&place.conflicts) && copy.ends_with("in/side/a") && fs::read(copy).unwrap() == b"1\r\n");
         fs::write(place.folder.join(".hidden"), "x").unwrap();
         fs::rename(place.folder.join(".hidden"), place.moving(&exactly(b"x"), ".hidden").unwrap()).unwrap();
-        place.recover(&[(".hidden", exactly(b"x"), true)]).unwrap();
+        place.recover(&[(".hidden", exactly(b"x"), true)], &[]).unwrap();
         assert!(place.folder.join(".hidden").exists());
         place.settle_down().unwrap();
         fs::remove_dir_all(&base).unwrap();
@@ -927,11 +932,11 @@ mod tests {
         fs::write(&file, "one").unwrap();
         let aside = place.moving(&hash(b"two"), "a.ics").unwrap();
         fs::hard_link(&file, &aside).unwrap();
-        place.recover(&[("a.ics", hash(b"one"), true)]).unwrap();
+        place.recover(&[("a.ics", hash(b"one"), true)], &[]).unwrap();
         assert!(!aside.exists() && fs::read(&file).unwrap() == b"one" && !place.replaced.exists() && !place.conflicts.exists());
         // Another file with the same contents is no second name.
         fs::write(&aside, "one").unwrap();
-        place.recover(&[("a.ics", hash(b"one"), true)]).unwrap();
+        place.recover(&[("a.ics", hash(b"one"), true)], &[]).unwrap();
         assert!(!aside.exists() && place.replaced.exists());
         fs::remove_dir_all(&base).unwrap();
     }

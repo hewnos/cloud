@@ -4,16 +4,18 @@
 //! changed or removed only in the version the caller knows, a folder removed
 //! only when it is empty.
 
+use std::cell::RefCell;
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::address::{folder, item, name_in, same_place, usable_name};
 use crate::dav::{Client, multistatus};
 use crate::error::{Error, Result};
-use crate::http::{Call, check};
+use crate::http::{Call, Cancel, Piece, check};
 use crate::xml::Ns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,12 +153,21 @@ impl Client {
     /// `ChangedOnServer` when it is another version by now, also when that
     /// shows only at the end: what was written is good only after an `Ok`.
     pub fn get_file(&self, folder: &str, entry: &Entry, to: &mut dyn Write) -> Result<()> {
+        self.get_rest(folder, entry, 0, to)
+    }
+
+    /// The same from a byte on. `BadAnswer` when the server cannot do that:
+    /// get all of it then.
+    pub(crate) fn get_rest(&self, folder: &str, entry: &Entry, from: u64, to: &mut dyn Write) -> Result<()> {
         let EntryType::File { size } = entry.entry_type else { return Err(Error::BadAnswer("not a file")) };
-        let headers = entry.etag.iter().map(|e| ("If-Match", e.clone())).collect();
-        let answer = self.http.get_file(&self.inside(folder, &entry.name)?, &Call { method: "GET", headers, body: Vec::new() }, size, to)?;
+        let mut headers: Vec<_> = entry.etag.iter().map(|e| ("If-Match", e.clone())).collect();
+        if from > 0 {
+            headers.push(("Range", format!("bytes={from}-")));
+        }
+        let answer = self.http.get_file(&self.inside(folder, &entry.name)?, &Call { method: "GET", headers, body: Vec::new() }, from, size, to)?;
         check(answer.status)?;
         match (&entry.etag, &answer.etag) {
-            _ if answer.status != 200 => Err(Error::BadAnswer("not the whole file")),
+            _ if !matches!(answer.status, 200 | 206) => Err(Error::BadAnswer("not the whole file")),
             (Some(known), Some(got)) if known != got => Err(Error::ChangedOnServer),
             _ => Ok(()),
         }
@@ -175,9 +186,75 @@ impl Client {
         if let Some(time) = modified.and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
             headers.push(("X-OC-MTime", time.as_secs().to_string()));
         }
-        let (answer, sent) = self.http.send_file(&self.inside(folder, name)?, &Call { method: "PUT", headers, body: Vec::new() }, file, size)?;
+        let sha: RefCell<Sha256> = RefCell::default();
+        let answer = self.http.send_file(&self.inside(folder, name)?, &Call { method: "PUT", headers, body: Vec::new() }, Piece { file, from: 0, size, sha: &sha })?;
         no_folder(answer.status)?;
-        Ok((answer.etag, sent))
+        Ok((answer.etag, sha.into_inner().finalize().into()))
+    }
+
+    /// Sends a large file in pieces, as Nextcloud takes them: into a folder
+    /// of its own among the account's uploads and then all at once to its
+    /// place. Pieces that are there from an earlier try are not sent again.
+    /// `None` when the server does not know this way.
+    pub(crate) fn send_in_pieces(&self, folder: &str, name: &str, only: Only<'_>, large: &Large<'_>) -> Result<Option<Sent>> {
+        let Large { file, size, modified, session, same } = *large;
+        let to = self.inside(folder, name)?;
+        let Some(place) = uploads(&to) else { return Ok(None) };
+        let place = self::folder(item(&place, session));
+        let destination = || ("Destination", to.to_string());
+        // The pieces are numbered from 1 to 10,000.
+        let piece = self.options().piece.max(size.div_ceil(9_000)).max(1);
+        let there: Vec<Entry> = match self.folder(place.as_str()) {
+            Ok(list) => list.entries,
+            Err(Error::NotFound) => {
+                let made = self.http.send(&place, &Call { method: "MKCOL", headers: vec![destination()], body: Vec::new() })?.status;
+                if !(200..300).contains(&made) {
+                    return Ok(None);
+                }
+                Vec::new()
+            }
+            Err(Error::Forbidden | Error::Status(_) | Error::BadAnswer(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let give_up = |e: Error| {
+            // Its room is needed, or it is good for nothing. The server
+            // clears old ones away by itself, too.
+            let _ = self.http.send(&place, &Call { method: "DELETE", ..Call::default() });
+            Err(e)
+        };
+        let sha: RefCell<Sha256> = RefCell::default();
+        for number in 1..=size.div_ceil(piece) {
+            let name = format!("{number:05}");
+            let from = (number - 1) * piece;
+            let part = Piece { file, from, size: piece.min(size - from), sha: &sha };
+            if there.iter().any(|e| e.name == name && e.entry_type == EntryType::File { size: Some(part.size) }) {
+                add_up(part, &self.options().cancel)?;
+                continue;
+            }
+            let headers = vec![destination(), ("OC-Total-Length", size.to_string()), ("Content-Type", "application/octet-stream".to_owned())];
+            match check(self.http.send_file(&item(&place, &name), &Call { method: "PUT", headers, body: Vec::new() }, part)?.status) {
+                Ok(()) => {}
+                Err(Error::ServerFull) => return give_up(Error::ServerFull),
+                Err(e) => return Err(e),
+            }
+        }
+        if !same() {
+            return give_up(Error::Disk(ErrorKind::UnexpectedEof));
+        }
+        let mut headers = vec![destination(), ("OC-Total-Length", size.to_string())];
+        headers.push(match only {
+            Only::New => ("Overwrite", "F".to_owned()),
+            // `If-Match` would be about the pieces.
+            Only::Version(etag) => ("If", format!("<{to}> ([{etag}])")),
+        });
+        if let Some(time) = modified.and_then(|m| m.duration_since(UNIX_EPOCH).ok()) {
+            headers.push(("X-OC-MTime", time.as_secs().to_string()));
+        }
+        let answer = self.http.send_and_wait(&item(&place, ".file"), &Call { method: "MOVE", headers, body: Vec::new() }, size)?;
+        match no_folder(answer.status) {
+            Ok(()) => Ok(Some((answer.etag, sha.into_inner().finalize().into()))),
+            Err(e) => give_up(e),
+        }
     }
 
     /// `ChangedOnServer` when something has this name already.
@@ -247,6 +324,53 @@ impl Client {
         let url = self.place(folder)?;
         if usable_name(name) { Ok(item(&url, name)) } else { Err(Error::Address("the name cannot be used")) }
     }
+}
+
+/// A large file on its way out.
+pub(crate) struct Large<'a> {
+    pub file: &'a File,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// The name of the folder for its pieces: another one for any other
+    /// contents or place.
+    pub session: &'a str,
+    /// Whether the file is still as it was. It is asked before the pieces
+    /// are put together, so that no mixture of two versions arrives.
+    pub same: &'a dyn Fn() -> bool,
+}
+
+/// A new version's tag, if the server gives one, and the SHA-256 of what was
+/// sent.
+pub(crate) type Sent = (Option<String>, [u8; 32]);
+
+/// Where Nextcloud takes pieces: from …/dav/files/ID/… to …/dav/uploads/ID/.
+fn uploads(file: &Url) -> Option<Url> {
+    let (before, after) = file.path().split_once("/dav/files/")?;
+    let id = after.split('/').next().filter(|id| !id.is_empty())?;
+    let mut url = file.clone();
+    url.set_path(&format!("{before}/dav/uploads/{id}/"));
+    Some(url)
+}
+
+/// Reads a piece that need not be sent, for the sum of the whole.
+fn add_up(piece: Piece<'_>, cancel: &Cancel) -> Result<()> {
+    let mut file = piece.file;
+    file.seek(SeekFrom::Start(piece.from))?;
+    let (mut left, mut bytes) = (piece.size, vec![0; 256 << 10]);
+    while left > 0 {
+        cancel.check()?;
+        let most = bytes.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        match file.read(&mut bytes[..most]) {
+            Ok(0) => return Err(Error::Disk(ErrorKind::UnexpectedEof)),
+            Ok(n) => {
+                piece.sha.borrow_mut().update(&bytes[..n]);
+                left -= n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// 409 is how WebDAV says that the folder around it is missing.

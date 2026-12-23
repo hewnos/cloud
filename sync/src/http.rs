@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -91,6 +91,10 @@ pub struct Options {
     pub max_item: usize,
     /// Most items in one collection.
     pub max_items: usize,
+    /// Files larger than this are sent in pieces of this size, where the
+    /// server can (Nextcloud), and go on where they stopped. Nextcloud wants
+    /// at least five megabytes and at most a hundred.
+    pub piece: u64,
     /// Most bytes one sync may get, so that a server cannot fill the disk.
     pub max_sync: u64,
     pub cancel: Cancel,
@@ -108,6 +112,7 @@ impl Default for Options {
             max_answer: 64 << 20,
             max_item: 8 << 20,
             max_items: 100_000,
+            piece: 10 << 20,
             max_sync: 4 << 30,
             cancel: Cancel::default(),
         }
@@ -140,10 +145,19 @@ pub(crate) struct Answer {
 #[derive(Clone, Copy)]
 enum Out<'a> {
     Bytes(&'a [u8]),
-    /// So many bytes from its start, and where to add them up.
-    File(&'a File, u64, &'a RefCell<Sha256>),
-    /// Nothing, but the answer may be long.
-    NothingLong,
+    File(Piece<'a>),
+    /// Nothing, but the answer may be long, or take as long as after so many
+    /// bytes were sent.
+    NothingLong(u64),
+}
+
+/// Part of a file, and where to add it up.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece<'a> {
+    pub file: &'a File,
+    pub from: u64,
+    pub size: u64,
+    pub sha: &'a RefCell<Sha256>,
 }
 
 pub(crate) struct Http {
@@ -208,22 +222,33 @@ impl Http {
     /// transfer may take as long as it needs, but not stand still for longer
     /// than `request_timeout`.
     ///
-    /// With the answer comes the SHA-256 of what was sent: the file may have
-    /// changed since it was looked at.
-    pub fn send_file(&self, url: &Url, call: &Call<'_>, file: &File, size: u64) -> Result<(Answer, [u8; 32])> {
-        let sha = RefCell::default();
-        let (response, url) = self.open(url, call, Out::File(file, size, &sha))?;
-        Ok((self.answer(response, url)?, sha.into_inner().finalize().into()))
+    /// What was sent is added up in `piece.sha`: the file may have changed
+    /// since it was looked at.
+    pub fn send_file(&self, url: &Url, call: &Call<'_>, piece: Piece<'_>) -> Result<Answer> {
+        let (response, url) = self.open(url, call, Out::File(piece))?;
+        self.answer(response, url)
     }
 
-    /// Asks for a file and writes it to `to` as it arrives: `size` bytes if
-    /// that is known, and never more. The time limit is as in `send_file`.
-    pub fn get_file(&self, url: &Url, call: &Call<'_>, size: Option<u64>, to: &mut dyn Write) -> Result<Answer> {
-        let (mut response, url) = self.open(url, call, Out::NothingLong)?;
-        if response.status().as_u16() != 200 {
-            return self.answer(response, url);
+    /// For a request without contents that takes the server as long as if so
+    /// many bytes were sent.
+    pub fn send_and_wait(&self, url: &Url, call: &Call<'_>, sent: u64) -> Result<Answer> {
+        let (response, url) = self.open(url, call, Out::NothingLong(sent))?;
+        self.answer(response, url)
+    }
+
+    /// Asks for a file, or the rest of it, and writes it to `to` as it
+    /// arrives: up to `size` bytes if that is known, and never more. The time
+    /// limit is as in `send_file`.
+    pub fn get_file(&self, url: &Url, call: &Call<'_>, from: u64, size: Option<u64>, to: &mut dyn Write) -> Result<Answer> {
+        let (mut response, url) = self.open(url, call, Out::NothingLong(0))?;
+        let status = response.status().as_u16();
+        // A server that does not know about parts sends all of it.
+        let starts = |range: &str| range.strip_prefix("bytes ").and_then(|r| r.split_once('-')).is_some_and(|(at, _)| at.parse() == Ok(from));
+        let is_it = if from == 0 { status == 200 } else { status == 206 && response.headers().get(header::CONTENT_RANGE).and_then(|r| r.to_str().ok()).is_some_and(starts) };
+        if !is_it {
+            return if matches!(status, 200 | 206) { Err(Error::BadAnswer(if from == 0 { "not the whole file" } else { "not the rest of the file" })) } else { self.answer(response, url) };
         }
-        let mut left = size.unwrap_or(u64::MAX);
+        let mut left = size.map_or(u64::MAX, |size| size.saturating_sub(from));
         let etag = etag(&response);
         let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
         let mut piece = vec![0; 64 << 10];
@@ -231,7 +256,7 @@ impl Http {
             self.options.cancel.check()?;
             match reader.read(&mut piece) {
                 Ok(0) if left > 0 && size.is_some() => return Err(Error::BadAnswer("a file cut short")),
-                Ok(0) => return Ok(Answer { status: 200, etag, body: Vec::new(), url }),
+                Ok(0) => return Ok(Answer { status, etag, body: Vec::new(), url }),
                 Ok(n) => {
                     left = left.checked_sub(n as u64).ok_or(Error::BadAnswer("a file longer than it said"))?;
                     to.write_all(&piece[..n])?;
@@ -254,6 +279,7 @@ impl Http {
             return Err(Error::PasswordInLog);
         }
         let mut url = url.clone();
+        let mut started: Option<Sha256> = None;
         for _ in 0..6 {
             self.options.cancel.check()?;
             self.allowed(&url)?;
@@ -269,11 +295,12 @@ impl Http {
             const UNSENDABLE: Error = Error::Address("it cannot be sent");
             let response = match out {
                 Out::Bytes(bytes) => self.agent.run(request.body(bytes).map_err(|_| UNSENDABLE)?).map_err(|e| failed(e, &url))?,
-                Out::File(file, size, sha) => {
-                    // Sent again after a redirect.
-                    sha.take();
+                Out::File(Piece { file, from, size, sha }) => {
+                    // After a redirect it is sent once more from its start.
+                    let before = started.get_or_insert_with(|| sha.borrow().clone());
+                    sha.replace(before.clone());
                     let mut body = Outgoing { file, sha, left: size, cancel: &self.options.cancel, trouble: None };
-                    body.file.rewind()?;
+                    body.file.seek(SeekFrom::Start(from))?;
                     request = request.header(header::CONTENT_LENGTH, size);
                     if size > WAIT_FROM {
                         // So a refusal comes before the contents are sent.
@@ -285,7 +312,7 @@ impl Http {
                         (result, None) => result.map_err(|e| failed(e, &url))?,
                     }
                 }
-                Out::NothingLong => self.agent.run(self.long(request.body(()).map_err(|_| UNSENDABLE)?, 0)).map_err(|e| failed(e, &url))?,
+                Out::NothingLong(sent) => self.agent.run(self.long(request.body(()).map_err(|_| UNSENDABLE)?, sent)).map_err(|e| failed(e, &url))?,
             };
             let status = response.status().as_u16();
             let text = |name: header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
