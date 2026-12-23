@@ -31,10 +31,12 @@ until curl -s -o /dev/null http://127.0.0.1:18903/dav/; do
     sleep 1
 done
 
-if ! occ user:info anna >/dev/null 2>&1; then
-    docker compose exec -T -u www-data -e OC_PASS=only-for-the-testbed nextcloud \
-        php occ user:add --password-from-env --display-name "Anna Example" anna
-fi
+for person in anna ben; do
+    if ! occ user:info $person >/dev/null 2>&1; then
+        docker compose exec -T -u www-data -e OC_PASS=only-for-the-testbed nextcloud \
+            php occ user:add --password-from-env --display-name "$person (made up)" $person
+    fi
+done
 # Repeated runs of the tests sign in many times from one address.
 occ config:system:set auth.bruteforce.protection.enabled --value=false --type=boolean >/dev/null
 occ config:system:set ratelimit.protection.enabled --value=false --type=boolean >/dev/null

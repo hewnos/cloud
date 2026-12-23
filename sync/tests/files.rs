@@ -1672,3 +1672,18 @@ fn how_long() {
     names.iter().for_each(|name| fs::remove_file(a.file(&format!("moved {name}"))).unwrap());
     time("all removed here");
 }
+
+/// In a folder that may only be read, what is removed here comes back.
+#[test]
+fn a_removal_that_is_not_allowed() {
+    let (data, a) = start(&["x/a", "x/b/c", "y1", "y2", "y3", "y4", "y5", "y6", "y7"]);
+    data.lock().unwrap().folder("x/empty");
+    a.sync();
+    a.sync();
+    data.lock().unwrap().refuses = Some(("DELETE x".into(), 403));
+    fs::remove_dir_all(a.file("x")).unwrap();
+    let report = a.agree().unwrap();
+    assert_eq!((report.received.len(), report.problems.len(), report.removed_there.len()), (2, 0, 0));
+    quiet(&data, &a);
+    assert!(a.file("x/empty").is_dir());
+}

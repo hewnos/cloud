@@ -541,3 +541,52 @@ fn files_at_random_on_a_plain_server() {
         files_at_random(WEBDAV, first..first + number("HEWN_SYNC_SEEDS", 2), 60);
     }
 }
+
+/// Ben shares a folder that Anna may only read. What she changes in it stays
+/// here and is said; what she removes comes back.
+#[test]
+fn a_share_that_can_only_be_read() {
+    if !on() {
+        return;
+    }
+    let ben = Client::new(NEXTCLOUD, "ben", &Secret::new(PASSWORD), options()).unwrap();
+    let anna = client(NEXTCLOUD);
+    let name = format!("From Ben {}", std::process::id());
+    let home = ben.files().unwrap();
+    ben.make_folder(&home, &name).unwrap();
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+    let _ = fs::remove_dir_all(&base);
+    let part = |home: &str| format!("{home}{}/", name.replace(' ', "%20"));
+    let sync = |client: &Client, who: &str| sync_files(client, &part(&client.files().unwrap()), &base.join(who).join("folder"), &base.join(who).join("state"), Answer::None);
+    sync(&ben, "ben").unwrap();
+    for path in ["a", "b", "c", "d", "e", "f/g"] {
+        let path = base.join("ben/folder").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "Ben's").unwrap();
+    }
+    sync(&ben, "ben").unwrap();
+    // Permission 1: to read.
+    let share = std::process::Command::new("curl").args(["-s", "-u", &format!("ben:{PASSWORD}"), "-H", "OCS-APIRequest: true", "-d", &format!("path=/{name}&shareType=0&shareWith=anna&permissions=1"), &format!("{NEXTCLOUD}/ocs/v2.php/apps/files_sharing/api/v1/shares")]).output().unwrap();
+    assert!(String::from_utf8_lossy(&share.stdout).contains("<status>ok</status>"), "{share:?}");
+    assert_eq!(sync(&anna, "anna").unwrap().received.len(), 6);
+    let here = base.join("anna/folder");
+    fs::write(here.join("a"), "Anna's").unwrap();
+    fs::write(here.join("new"), "Anna's").unwrap();
+    fs::remove_file(here.join("b")).unwrap();
+    fs::rename(here.join("c"), here.join("moved")).unwrap();
+    let report = sync(&anna, "anna");
+    println!("{report:?}");
+    for _ in 0..2 {
+        println!("{:?}", sync(&anna, "anna"));
+    }
+    let read = |path: &str| fs::read_to_string(here.join(path)).unwrap_or_default();
+    assert_eq!((read("a"), read("new"), read("b"), read("c"), read("moved")), ("Anna's".into(), "Anna's".into(), "Ben's".into(), "Ben's".into(), "Ben's".into()));
+    // What Ben changes still comes.
+    fs::write(base.join("ben/folder/d"), "changed").unwrap();
+    fs::remove_file(base.join("ben/folder/e")).unwrap();
+    let report = sync(&ben, "ben").unwrap();
+    assert_eq!((report.sent.as_slice(), report.received.len(), report.removed_here.len()), (&["d".to_owned()][..], 0, 0));
+    sync(&anna, "anna").unwrap();
+    assert!(read("d") == "changed" && !here.join("e").exists());
+    fs::remove_dir_all(&base).unwrap();
+}

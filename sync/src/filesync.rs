@@ -1146,6 +1146,11 @@ impl Run<'_> {
                 self.tree.forget(number);
                 Ok(())
             }
+            // It may only be read. So it comes back, in the next round.
+            Err(Error::Forbidden) => {
+                self.add_numbers("restore", &[number]);
+                self.raced(&step.path)
+            }
             Err(e) => self.refused(&step.path, e),
         }
     }

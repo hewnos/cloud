@@ -67,6 +67,7 @@ What is different:
 - Every byte counts, line ends too. Whether a file changed is seen by its size, times and number on the disk; only one that looks different is read.
 - What was renamed or moved on one side is moved on the other (`Report::moved`). What is in doubt is removed and sent again.
 - A folder goes only when it is empty. If something not synced is still in it here, it stays (`not-empty`).
+- In a folder on the server that may only be read, a removed file comes back, and an edited or new one is a problem (`forbidden`) and stays here.
 - Where a file and a folder have one name, the server's keeps it and the other gets a number.
 - Links, pipes and other drives inside the folder are left alone, and nothing is written through a link. Files of the moment are not synced: `.part`, `.crdownload`, `.swp`, `.~lock.…#`, `~$…`, `.nfs…`, `.Trash-…`.
 - A new version of a file keeps the permissions of the old one. Permissions, owners and extended attributes are not synced; the time of the last change is.
