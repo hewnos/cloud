@@ -26,8 +26,9 @@ pub(crate) type Hash = [u8; 32];
 
 /// A file half written.
 const PART: &str = ".hewn-sync.part";
-/// `.hewn-sync-HASH-N.tmp`: a file on its way in or out. If its contents
-/// have that hash it can go; if not, it is somebody's edit (see `recover`).
+/// `.hewn-sync-HASH-FILE-N.tmp`: a file on its way in or out. HASH is that
+/// of the contents that may go, FILE stands for the name it belongs to (see
+/// `recover`).
 const MOVING: &str = ".hewn-sync-";
 const MARK: &str = ".hewn-sync";
 
@@ -81,24 +82,28 @@ pub(crate) enum Fill<'a> {
     File(&'a Path),
 }
 
-/// A folder of items, and the folders for copies from conflicts and for
-/// what was removed.
+/// A folder of items, and the folders for copies from conflicts, for what
+/// was removed, and for versions that were replaced before the server was
+/// seen to have them.
 pub(crate) struct Place {
     pub folder: PathBuf,
     pub conflicts: PathBuf,
     pub removed: PathBuf,
+    pub replaced: PathBuf,
     pub max: usize,
-    /// Whether `put` moves what it may drop to the removed files instead.
+    /// Whether `put` moves what it may drop to the replaced files instead.
     pub retire: Cell<bool>,
     /// Changed since the last `settle_down`.
     changed: Cell<bool>,
     /// Whether to try exchanging two files; tests turn it off.
     exchange: bool,
+    /// Whether to try renaming into another folder; tests turn it off.
+    rename_out: bool,
 }
 
 impl Place {
     pub fn new(folder: &Path, state: &Path, max: usize) -> Self {
-        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), max, retire: Cell::new(false), changed: Cell::new(false), exchange: true }
+        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, retire: Cell::new(false), changed: Cell::new(false), exchange: true, rename_out: true }
     }
 
     pub fn look(&self, file: &str) -> io::Result<Look> {
@@ -113,7 +118,7 @@ impl Place {
     }
 
     /// Makes the folder if need be and gives it a new mark.
-    pub fn set_mark(&self, mark: &Mark) -> io::Result<File> {
+    pub fn set_mark(&self, mark: &Mark) -> io::Result<Held> {
         private_folder(&self.folder)?;
         let path = self.folder.join(MARK);
         if self.mark().is_none() {
@@ -122,18 +127,18 @@ impl Place {
             sync_folder_entry(&self.folder)?;
         }
         let file = self.hold()?;
-        write_mark(&file, mark)?;
+        write_mark(&file.0, mark)?;
         Ok(file)
     }
 
     /// Opens the mark of a folder that has one. The open file holds a lock
     /// on the folder, and keeps its drive from being put away meanwhile.
-    pub fn hold(&self) -> io::Result<File> {
+    pub fn hold(&self) -> io::Result<Held> {
         let file = OpenOptions::new().read(true).write(true).custom_flags(OFlags::NOFOLLOW.bits() as i32).open(self.folder.join(MARK))?;
         match file.try_lock() {
             Err(fs::TryLockError::WouldBlock) => Err(ErrorKind::ResourceBusy.into()),
             // Some network file systems have no locks.
-            Err(fs::TryLockError::Error(_)) | Ok(()) => Ok(file),
+            Err(fs::TryLockError::Error(_)) | Ok(()) => Ok(Held(file)),
         }
     }
 
@@ -148,7 +153,7 @@ impl Place {
         if matches!(target.symlink_metadata(), Ok(m) if !m.is_file()) {
             return Ok(Put::NotAFile);
         }
-        let (moving, new) = self.prepare(fill)?;
+        let (moving, new) = self.prepare(fill, file)?;
         let result = self.swap(&moving, &target, file, new, droppable);
         if result.is_err() || matches!(result, Ok(Put::NotAFile)) {
             // Only what was brought here may be thrown away.
@@ -185,8 +190,8 @@ impl Place {
                     // A file system that cannot exchange: the old one moves
                     // out of the way first. If all stops between the two,
                     // `recover` puts it back.
-                    let aside = self.moving(&new);
-                    match fs::rename(target, &aside) {
+                    let aside = self.moving(&new, file)?;
+                    match rename_new(target, &aside) {
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         other => other?,
                     }
@@ -231,13 +236,13 @@ impl Place {
             Ok(m) if !m.is_file() => return Ok(Taken::NotAFile),
             Ok(_) => {}
         }
-        let moving = self.moving(known);
-        fs::rename(&target, &moving)?;
+        let moving = self.moving(known, file)?;
+        rename_new(&target, &moving)?;
         self.changed.set(true);
         let edited = match look(&moving, 0) {
             Ok(Look::File { hash, .. }) if hash == *known => {
                 if keep {
-                    self.keep_removed(&moving, file, &hash)?;
+                    self.keep_dated(&self.removed, &moving, file, &hash)?;
                 } else {
                     fs::remove_file(&moving)?;
                 }
@@ -256,8 +261,10 @@ impl Place {
 
     /// After a run that was cut off: puts back a known file that is missing
     /// from its place, and keeps edits that lie between two places as copies.
-    /// What cannot be read stays where it is.
-    pub fn recover(&self, known: &[(&str, Hash)], extension: &str) -> io::Result<()> {
+    /// `known` are the files' names and contents, and whether the server was
+    /// seen to have them; only then may they go. What cannot be read stays
+    /// where it is.
+    pub fn recover(&self, known: &[(&str, Hash, bool)], extension: &str) -> io::Result<()> {
         let entries = match fs::read_dir(&self.folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             other => other?,
@@ -269,30 +276,43 @@ impl Place {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let Some(expected) = name.strip_prefix(MOVING).and_then(|n| n.strip_suffix(".tmp")).and_then(|n| n.split('-').next()) else { continue };
+            let Some(rest) = name.strip_prefix(MOVING).and_then(|n| n.strip_suffix(".tmp")) else { continue };
+            let mut parts = rest.split('-');
+            let (expected, its_file) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
             let Ok(Look::File { hash, .. }) = look(&path, 0) else { continue };
-            let its: Vec<&str> = known.iter().filter(|k| k.1 == hash).map(|k| k.0).collect();
-            if let Some(file) = its.iter().find(|f| matches!(self.look(f), Ok(Look::Missing))) {
+            let file = known.iter().map(|k| k.0).find(|f| name_mark(f) == its_file);
+            if let Some(file) = file.filter(|f| matches!(self.look(f), Ok(Look::Missing))) {
                 rename_new(&path, &self.folder.join(file))?;
                 self.changed.set(true);
-            } else if hex(&hash) == expected || !its.is_empty() {
+                continue;
+            }
+            let unseen = known.iter().any(|k| k.1 == hash) && !known.iter().any(|k| k.1 == hash && k.2);
+            let saved = known.iter().any(|k| k.1 == hash && k.2);
+            if saved || hex(&hash) == expected && !unseen {
                 fs::remove_file(&path)?;
             } else {
-                // The file whose new contents it made room for.
-                let has = |n: &&String| !n.starts_with('.') && matches!(self.look(n), Ok(Look::File { hash, .. }) if hex(&hash) == expected);
-                let file = names.iter().find(has).cloned().unwrap_or_else(|| format!("recovered.{extension}"));
+                let made_room = |n: &&String| !n.starts_with('.') && name_mark(n) == its_file;
+                let file = file.map(str::to_owned).or_else(|| names.iter().find(made_room).cloned()).unwrap_or_else(|| format!("recovered.{extension}"));
                 self.keep_copy(&path, &file, &hash)?;
             }
         }
         Ok(())
     }
 
-    /// Deletes files that were removed longer than `age` seconds ago.
-    pub fn forget_removed(&self, age: u64) {
-        for group in fs::read_dir(&self.removed).into_iter().flatten().flatten() {
-            let at = group.file_name().to_str().and_then(removed_at);
-            if at.is_some_and(|at| seconds().saturating_sub(at) > age) {
-                let _ = fs::remove_dir_all(group.path());
+    /// Deletes files that were removed or replaced longer than `age` seconds
+    /// ago.
+    pub fn forget_old(&self, age: u64) {
+        let now = seconds();
+        for base in [&self.removed, &self.replaced] {
+            for group in fs::read_dir(base).into_iter().flatten().flatten() {
+                let name = group.file_name();
+                let Some((at, rest)) = name.to_str().and_then(|n| Some((removed_at(n)?, n.split_once('-')?.1))) else { continue };
+                if at < CLOCK_IS_SET && now >= CLOCK_IS_SET {
+                    // The clock was wrong then: count from now.
+                    let _ = fs::rename(group.path(), base.join(format!("{now}-{rest}")));
+                } else if now.saturating_sub(at) > age {
+                    let _ = fs::remove_dir_all(group.path());
+                }
             }
         }
     }
@@ -305,16 +325,23 @@ impl Place {
     }
 
     /// A name nothing has: what `recover` could not read may still be there.
-    fn moving(&self, expected: &Hash) -> PathBuf {
-        let name = |n: u32| self.folder.join(format!("{MOVING}{}-{n}.tmp", hex(expected)));
-        (0..).map(name).find(|p| p.symlink_metadata().is_err()).expect("some number is free")
+    fn moving(&self, expected: &Hash, file: &str) -> io::Result<PathBuf> {
+        for n in 0..1000 {
+            let path = self.folder.join(format!("{MOVING}{}-{}-{n}.tmp", hex(expected), name_mark(file)));
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        Err(ErrorKind::ResourceBusy.into())
     }
 
-    fn prepare(&self, fill: Fill<'_>) -> io::Result<(PathBuf, Hash)> {
+    fn prepare(&self, fill: Fill<'_>, file: &str) -> io::Result<(PathBuf, Hash)> {
         let part = self.folder.join(PART);
         let hash = write_new(&part, fill)?;
-        let moving = self.moving(&hash);
-        fs::rename(part, &moving)?;
+        let moving = self.moving(&hash, file)?;
+        rename_new(&part, &moving)?;
         Ok((moving, hash))
     }
 
@@ -330,18 +357,19 @@ impl Place {
         self.move_to(from, &self.conflicts, self.conflicts.join(&hex(hash)[..16]), file)
     }
 
-    fn keep_removed(&self, from: &Path, file: &str, hash: &Hash) -> io::Result<PathBuf> {
-        self.move_to(from, &self.removed, self.removed.join(format!("{}-{}", seconds(), &hex(hash)[..16])), file)
+    fn keep_dated(&self, base: &Path, from: &Path, file: &str, hash: &Hash) -> io::Result<PathBuf> {
+        self.move_to(from, base, base.join(format!("{}-{}", seconds(), &hex(hash)[..16])), file)
     }
 
     fn drop_old(&self, old: &Path, file: &str, hash: &Hash, new: Hash) -> io::Result<()> {
-        if self.retire.get() && *hash != new { self.keep_removed(old, file, hash).map(|_| ()) } else { fs::remove_file(old) }
+        if self.retire.get() && *hash != new { self.keep_dated(&self.replaced, old, file, hash).map(|_| ()) } else { fs::remove_file(old) }
     }
 
     fn move_to(&self, from: &Path, base: &Path, group: PathBuf, file: &str) -> io::Result<PathBuf> {
         private_folder(&group)?;
         let copy = group.join(file);
-        match fs::rename(from, &copy) {
+        let moved = if self.rename_out { fs::rename(from, &copy) } else { Err(ErrorKind::CrossesDevices.into()) };
+        match moved {
             Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                 let part = group.join(PART);
                 write_new(&part, Fill::File(from))?;
@@ -357,6 +385,14 @@ impl Place {
         sync_folder_entry(base)?;
         Ok(copy)
     }
+}
+
+/// Any earlier time (2020) is from a computer whose clock was not set.
+const CLOCK_IS_SET: u64 = 1_577_836_800;
+
+/// Stands for a file's name in the name of a file on its way.
+fn name_mark(file: &str) -> String {
+    hex(&hash(file.as_bytes()))[..16].to_owned()
 }
 
 /// When a file was removed, from the name of its group.
@@ -488,6 +524,17 @@ pub(crate) fn replace_own(path: &Path, data: &[u8]) -> io::Result<()> {
     sync_folder_entry(parent(path))
 }
 
+/// An open file with a lock on it. The lock is given back at once and not
+/// only when the file is closed everywhere: a program that is just being
+/// started has it open for a moment too.
+pub(crate) struct Held(pub File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) fn write_mark(file: &File, mark: &Mark) -> io::Result<()> {
     let text = mark.text();
     file.write_all_at(text.as_bytes(), 0)?;
@@ -550,12 +597,12 @@ mod tests {
 
     #[test]
     fn putting_and_taking_with_and_without_exchange() {
-        for exchange in [true, false] {
-            let base = std::env::temp_dir().join(format!("hewn-sync-files-{}-{exchange}", std::process::id()));
+        for (exchange, rename_out) in [(true, true), (false, true), (true, false)] {
+            let base = std::env::temp_dir().join(format!("hewn-sync-files-{}-{exchange}-{rename_out}", std::process::id()));
             let _ = fs::remove_dir_all(&base);
             let mut place = Place::new(&base.join("folder"), &base.join("state"), 100);
             private_folder(&place.folder).unwrap();
-            place.exchange = exchange;
+            (place.exchange, place.rename_out) = (exchange, rename_out);
             let file = place.folder.join("a.ics");
             assert!(matches!(place.put("a.ics", Fill::Bytes(b"one"), &[]).unwrap(), Put::Done));
             assert!(matches!(place.put("a.ics", Fill::Bytes(b"two"), &[hash(b"one")]).unwrap(), Put::Done));
@@ -569,8 +616,11 @@ mod tests {
             assert!(matches!(place.take_away("a.ics", &hash(b"three"), true).unwrap(), Taken::Done));
             assert!(matches!(place.take_away("a.ics", &hash(b"three"), true).unwrap(), Taken::Done));
 
-            assert_eq!(fs::read_dir(&place.removed).unwrap().count(), 1);
-            place.forget_removed(60);
+            let group = fs::read_dir(&place.removed).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(fs::read(group.join("a.ics")).unwrap(), b"three");
+            // From a time before the clock was set: not deleted at once.
+            fs::rename(group, place.removed.join("100-aa")).unwrap();
+            place.forget_old(60);
             assert_eq!(fs::read_dir(&place.removed).unwrap().count(), 1);
 
             std::os::unix::fs::symlink("elsewhere", &file).unwrap();
