@@ -44,7 +44,7 @@ What needs an answer first; until then nothing is done:
 
 An item the server cannot give out is not replaced or removed there for a week after the first failure, since nobody can say what would be lost. Until then it is in the problems (`not-delivered`). After that an edit or a removal made here goes there, and the server's version goes without a copy. If its tag changed as well, it stays as it is and is reported until the server gives it out.
 
-What is left out is in `Report::problems` and `Status::problems`, and does not stop the rest: half a file, several contacts in one file, an item the server refuses or does not keep, a link in a file's place. Look at them besides `last_success`. Such items are tried again at each sync. After ten failures in a row a sync leaves the other items that failed before for the next time and ends with an error; each time others come first.
+What is left out is in `Report::problems` and `Status::problems`, and does not stop the rest: half a file, several contacts in one file, an item the server refuses or does not keep, a link in a file's place. Look at them besides `last_success`. Such items are tried again at each sync. After ten failures in a row a sync leaves the other items that failed before, or were never asked for, for the next time and ends with an error; each time others come first. So with more than ten items that the server can never give out, every sync ends with an error and `last_success` stands still, though all else is in step: show the problems too. New items and items removed elsewhere but edited here may then wait as well.
 
 On the disk:
 
@@ -65,8 +65,8 @@ Not there yet: files and photos, making or renaming calendars, and a push from t
 - Nextcloud and Radicale refuse a second item with the same UID (409).
 - Nextcloud takes a file with several contacts as one item; Radicale refuses it (400). This library does not send one.
 - Radicale changes the order of lines when it saves.
-- Items should keep their UID. Most servers see to that; this library makes the best of one that does not, but an item can be there twice, never lost: when a server changes or drops UIDs and the item is edited, here or elsewhere, or a conflict about it is settled with `Settle::Mine`.
-- A contact without a UID cannot always be told from a new one. It can be there twice when it was sent, the answer was lost and the file was renamed before the next sync, or when a file was moved over another one while the first was edited elsewhere. The same can happen with a UID when the server gave an item another name and cannot give it out just then.
+- Items should keep their UID. Most servers see to that; this library makes the best of one that does not, but an item can be there twice, never lost: when a server changes or drops UIDs and the item is edited, here or elsewhere, or a conflict about it is settled with `Settle::Mine`, or a new item was sent and the answer was lost. Several edits elsewhere within a day can also bring the question about many removals; "put them back" then doubles them.
+- A contact without a UID cannot always be told from a new one. It can be there twice when it was sent, the answer was lost and the file was renamed before the next sync, or when a file was moved over another one while the first was edited elsewhere. The same can happen with a UID when the server gave an item another name and fails when asked for it just then.
 - A server whose tags only count can use a tag again after it was restored from a backup, for other contents. This library sees that only when the item is changed or removed here: then the server's version is read first and goes to `replaced_files`. Until that, or a change there, the two sides differ.
 
 ## For programs that use it
