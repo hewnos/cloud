@@ -17,6 +17,7 @@ rustls-native-certs = "0.8"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde_json = "1"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 # `tls.rs` uses ureq's transport interface, which may change between minor
 # versions: move this on purpose, not by accident.
 ureq = { version = "~3.6", default-features = false }
@@ -24,6 +25,10 @@ url = "2"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+
+[features]
+# Only for tests: names behave as on a FAT disk.
+pretend-fat = []
 
 [lints.rust]
 unsafe_code = "deny"

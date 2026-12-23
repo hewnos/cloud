@@ -25,7 +25,8 @@ The same as for calendars and contacts, and for the same reasons:
 - A file or folder that was renamed is known by the server's own number for it, or here by the file's number and contents, and is moved, not sent again.
 - A folder is removed only when everything in it was known and is gone, and it is empty. Its files go one by one, each with a check of its version.
 - Files are looked at for changes by size and times first, and read only when those differ.
-- Names that differ only in case, or that the other side cannot have, are reported and left alone.
+- Names that the other side cannot have are reported and left alone. So are names that differ only in case where the disk here takes them for one: the first of them is synced. Letters with accents, written as one sign or as two, count as the same name, and the file here takes the server's way.
+- If nearly all files have other contents on the server at once, that is a question too: another account behind the same address, an old backup, or files made unreadable by a bad program.
 
 ## What servers really do
 

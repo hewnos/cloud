@@ -15,6 +15,7 @@ mod folder;
 mod http;
 mod login;
 mod moves;
+mod names;
 mod plan;
 mod room;
 mod shape;

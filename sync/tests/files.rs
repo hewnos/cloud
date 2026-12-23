@@ -60,6 +60,8 @@ struct Data {
     no_tag: bool,
     /// Cannot look at this one just now: only a status in lists.
     broken: Option<String>,
+    /// As Nextcloud, writes letters with accents as one sign.
+    composes: bool,
     /// What no name may have in it (400).
     bad_name: Option<&'static str>,
 }
@@ -190,6 +192,7 @@ fn one(stream: TcpStream, data: &mut Data) {
     }
     let top = if data.pieces { "/dav/files/anna/" } else { "/files/" };
     let path = decode(path.strip_prefix(top).unwrap()).trim_end_matches('/').to_owned();
+    let path = if data.composes { path.replace("e\u{301}", "\u{e9}") } else { path };
     let request = format!("{method} {path}");
     data.log.push(request.clone());
     if let Some((_, hook)) = data.hook.take_if(|(at, _)| request.starts_with(at.as_str())) {
@@ -1404,6 +1407,14 @@ fn child_on_a_small_disk() {
         a.sync();
         a.sync();
     }
+    // As if that had been last week: what was kept today stays.
+    for what in ["removed", "replaced"] {
+        for group in fs::read_dir(a.base.join(format!("state/files.{what}"))).into_iter().flatten().flatten() {
+            let name = group.file_name().into_string().unwrap();
+            let (at, rest) = name.split_once('-').unwrap();
+            fs::rename(group.path(), group.path().with_file_name(format!("{}-{rest}", at.parse::<u64>().unwrap() - 7 * 86_400))).unwrap();
+        }
+    }
     println!("kept {:?}", removed_files(&a.state()).unwrap().len() + replaced_files(&a.state()).unwrap().len());
     a.write("signal", "large");
     let result = a.sync_with(Answer::None);
@@ -2205,4 +2216,158 @@ fn a_server_that_moves_only_a_part() {
     assert_eq!((report.moved.len(), report.sent.len()), (0, 2));
     data.lock().unwrap().refuses = None;
     quiet(&data, &a);
+}
+
+/// Nearly everything has other contents on the server: a question, and both
+/// answers work.
+#[test]
+fn everything_replaced_there() {
+    for keep_mine in [false, true] {
+        let names: Vec<String> = (0..30).map(|i| format!("f{i}")).collect();
+        let (data, a) = start(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        a.sync();
+        a.sync();
+        names[..25].iter().for_each(|n| data.lock().unwrap().put(n, b"another account's"));
+        assert_eq!(a.sync_with(Answer::None), Err(Error::ManyRemovals { side: HERE, removed: 25, total: 30 }));
+        assert_eq!((a.read("f3").as_str(), a.status().question.unwrap().removed), ("first f3", 25));
+        let answer = if keep_mine { Answer::Restore { side: HERE } } else { Answer::Remove { side: HERE } };
+        // It holds over a failed run.
+        data.lock().unwrap().requests_left = Some(1);
+        assert!(a.sync_with(answer).is_err());
+        data.lock().unwrap().requests_left = None;
+        a.sync();
+        assert_eq!(a.read("f3"), if keep_mine { "first f3" } else { "another account's" });
+        quiet(&data, &a);
+        // One more is like any other.
+        data.lock().unwrap().put("f1", b"one");
+        assert_eq!(a.sync().received, ["f1"]);
+    }
+    // Fewer, or few in all, are no question.
+    let (data, a) = start(&["a", "b", "c", "d"]);
+    a.sync();
+    ["a", "b", "c", "d"].iter().for_each(|n| data.lock().unwrap().put(n, b"new"));
+    assert_eq!(a.sync().received.len(), 4);
+}
+
+/// Letters with accents as two signs, on a server that stores them as one.
+#[test]
+fn accents_as_two_signs() {
+    let (data, a) = start(&["k"]);
+    data.lock().unwrap().composes = true;
+    a.sync();
+    a.write("Cafe\u{301}/menu\u{301}", "mine");
+    a.write("Cafe\u{301}/vide\u{301}/x", "mine");
+    data.lock().unwrap().put("th\u{e9}", b"theirs");
+    a.write("th\u{e9}", "theirs");
+    (0..3).for_each(|_| drop(a.sync()));
+    quiet(&data, &a);
+    assert!(a.file("Caf\u{e9}/vid\u{e9}/x").exists());
+    a.write("Caf\u{e9}/menu\u{301}", "mine, edited");
+    a.sync();
+    quiet(&data, &a);
+    // Both ways to write it, side by side: one can not be there, and is said.
+    a.write("the\u{301}", "other");
+    let report = a.sync();
+    assert_eq!(report.problems, [Problem { file: "the\u{301}".into(), reason: ProblemReason::UnusableName }]);
+    assert_eq!((a.read("th\u{e9}"), a.read("the\u{301}")), ("theirs".into(), "other".into()));
+    fs::remove_file(a.file("the\u{301}")).unwrap();
+    a.sync();
+    quiet(&data, &a);
+}
+
+/// Written through a mapping: the time of change does not move again until
+/// the page was written to the disk.
+#[test]
+fn written_through_a_mapping() {
+    let (data, a) = start(&["db", "k"]);
+    data.lock().unwrap().put("db", &vec![b'0'; 4096]);
+    a.sync();
+    a.sync();
+    let mut p = std::process::Command::new("python3").args(["-I", "-c", "import mmap,sys\nf=open(sys.argv[1],'r+b');m=mmap.mmap(f.fileno(),0)\nfor l in sys.stdin:\n m[0:1]=l[:1].encode();print('ok',flush=True)\nm.flush()"]).arg(a.file("db")).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(p.stdout.take().unwrap());
+    let mut put = p.stdin.take().unwrap();
+    let mut set = |c: &str| { put.write_all(c.as_bytes()).unwrap(); let mut l = String::new(); said.read_line(&mut l).unwrap(); };
+    set("1\n");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    println!("{:?}", a.sync());
+    println!("{:?}", a.sync());
+    set("2\n");
+    drop(put);
+    p.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    println!("{:?}", a.sync());
+    let there = data.lock().unwrap().all()["db"].clone().unwrap();
+    assert_eq!(a.read("db").as_bytes()[0] as char, there[0] as char, "a change that is never seen");
+}
+
+/// `cargo test --features pretend-fat --test files on_fat`: names lead to the
+/// entry that differs only in large and small letters.
+#[cfg(feature = "pretend-fat")]
+mod on_fat {
+    use super::*;
+
+    #[test]
+    fn two_names_that_differ_in_case() {
+        let (data, a) = start(&["Readme.txt", "readme.txt", "x/A/1", "x/a/2", "k1", "k2", "end.", "why?", "k5"]);
+        let before = data.lock().unwrap().all();
+        for _ in 0..4 {
+            let report = a.sync_with(Answer::None).unwrap();
+            let names: Vec<&str> = report.problems.iter().map(|p| p.file.as_str()).collect();
+            assert_eq!(names, ["end.", "readme.txt", "why?", "x/a"]);
+            assert!(report.problems.iter().all(|p| p.reason == ProblemReason::UnusableName));
+        }
+        assert_eq!(data.lock().unwrap().all(), before);
+        assert_eq!((a.read("Readme.txt"), a.read("x/A/1"), a.all().len()), ("first Readme.txt".into(), "first x/A/1".into(), 7));
+        // The one that is here goes on being synced; the other may take its
+        // place when it is gone.
+        a.write("Readme.txt", "edited");
+        a.sync();
+        assert_eq!(data.lock().unwrap().all()["Readme.txt"].as_deref(), Some(&b"edited"[..]));
+        assert_eq!(data.lock().unwrap().all()["readme.txt"].as_deref(), Some(&b"first readme.txt"[..]));
+        data.lock().unwrap().remove("Readme.txt");
+        for _ in 0..3 {
+            a.agree().unwrap();
+        }
+        assert!(data.lock().unwrap().all().contains_key("readme.txt") && a.read("readme.txt") == "first readme.txt");
+    }
+
+    /// Other letters for the same name, on either side, by a server that
+    /// numbers its files and by one that does not.
+    #[test]
+    fn only_the_case_changed() {
+        for plain in [false, true] {
+            let (data, a) = start(&["readme.txt", "x/1", "k1", "k2", "k3", "k4", "k5"]);
+            (data.lock().unwrap().plain, data.lock().unwrap().no_tag) = (plain, plain);
+            a.sync();
+            a.sync();
+            data.lock().unwrap().shift("readme.txt", "Readme.txt");
+            data.lock().unwrap().shift("x", "X");
+            for _ in 0..3 {
+                a.agree().unwrap();
+            }
+            quiet(&data, &a);
+            assert_eq!((a.read("Readme.txt"), a.all().contains_key("X/1"), a.all().len()), ("first readme.txt".into(), true, 8));
+            fs::rename(a.file("Readme.txt"), a.file("README.txt")).unwrap();
+            fs::rename(a.file("X"), a.file("x")).unwrap();
+            for _ in 0..3 {
+                a.agree().unwrap();
+            }
+            quiet(&data, &a);
+            assert!(data.lock().unwrap().all().contains_key("README.txt") && a.all().contains_key("x/1"));
+        }
+    }
+
+    /// The first sync, with the same names here in other letters.
+    #[test]
+    fn there_already_in_other_letters() {
+        let (data, a) = start(&["Same", "Other", "Folder/x"]);
+        a.write("same", "first Same");
+        a.write("other", "mine");
+        a.write("folder/y", "mine");
+        for _ in 0..3 {
+            a.agree().unwrap();
+        }
+        quiet(&data, &a);
+        assert_eq!((a.all().into_keys().collect::<Vec<_>>(), a.kept("conflicts").into_values().collect::<Vec<_>>()), (vec!["Folder".to_owned(), "Folder/x".into(), "Folder/y".into(), "Other".into(), "Same".into()], vec!["mine".to_owned()]));
+    }
 }

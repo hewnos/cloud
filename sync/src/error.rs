@@ -46,8 +46,9 @@ pub enum Error {
     BadAnswer(&'static str),
     /// Any other HTTP status.
     Status(u16),
-    /// A sync would remove an unusual share of the items on one side.
-    /// Nothing was removed. Ask the person, then run again allowing it.
+    /// A sync would remove an unusual share of the items on one side or, in a
+    /// folder of files, replace nearly all with other contents from the
+    /// server. Nothing was done. Ask the person, then run again allowing it.
     ManyRemovals { side: Side, removed: usize, total: usize },
     /// The folder is not the one that was synced before: it is missing, its
     /// drive is not connected, or it was put back from a backup. Nothing was

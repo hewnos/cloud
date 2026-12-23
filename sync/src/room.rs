@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::statvfs;
 
 use crate::error::Result;
-use crate::files::{beside, is_mine, parent, removed_at};
+use crate::files::{beside, is_mine, parent, removed_at, seconds};
 use crate::folder::{drop_copy, entries, kept_in};
 
 /// Versions of one file.
@@ -57,6 +57,14 @@ struct Kept {
 /// Lets kept versions go that are too many, and the oldest until `want`
 /// bytes fit on their disk as well. Whether any went for want of room.
 pub(crate) fn make_room(state: &Path, want: u64) -> Result<bool> {
+    match Disk::of(parent(state)) {
+        // Nothing was kept yet.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        disk => clear(state, disk?, want),
+    }
+}
+
+fn clear(state: &Path, disk: Disk, want: u64) -> Result<bool> {
     let mut all = Vec::new();
     for (base, replaced) in [(beside(state, "removed"), false), (beside(state, "replaced"), true)] {
         for (name, group) in entries(&base)? {
@@ -70,14 +78,16 @@ pub(crate) fn make_room(state: &Path, want: u64) -> Result<bool> {
     if all.is_empty() {
         return Ok(false);
     }
-    let (go, for_room) = superfluous(all, Disk::of(parent(state))?, want);
+    let (go, for_room) = superfluous(all, disk, want, seconds());
     for kept in go {
         drop_copy(&kept.copy, state)?;
     }
     Ok(for_room)
 }
 
-fn superfluous(mut all: Vec<Kept>, disk: Disk, want: u64) -> (Vec<Kept>, bool) {
+/// `now`: what was put there within a day before it stays, but for more than
+/// ten versions of one file.
+fn superfluous(mut all: Vec<Kept>, disk: Disk, want: u64, now: u64) -> (Vec<Kept>, bool) {
     all.retain(|k| !k.mine);
     // The latest first.
     all.sort_by(|a, b| (b.at, &b.copy).cmp(&(a.at, &a.copy)));
@@ -89,12 +99,21 @@ fn superfluous(mut all: Vec<Kept>, disk: Disk, want: u64) -> (Vec<Kept>, bool) {
         if kept.replaced && *count > VERSIONS { go.push(kept) } else { stay.push(kept) }
     }
     let mut bytes: u64 = stay.iter().map(|k| k.size).sum();
+    let mut count = stay.len();
     let mut free = disk.free + go.iter().map(|k| k.size).sum::<u64>();
     let before = go.len();
-    while bytes > disk.total / 10 || stay.len() > MOST_FILES || free < disk.comfortable().max(disk.spare()).saturating_add(want) {
+    stay.retain(|k| k.at.saturating_add(24 * 60 * 60) < now);
+    // Not in vain: if all of it is not enough, it does not go for this. For a
+    // file that comes, just enough will do.
+    let most = free + stay.iter().map(|k| k.size).sum::<u64>();
+    let comfortable = disk.comfortable().max(disk.spare()).saturating_add(want);
+    let just_enough = if want > 0 { disk.spare().saturating_add(want) } else { u64::MAX };
+    let goal = [comfortable, just_enough].into_iter().find(|goal| *goal <= most).unwrap_or(0);
+    while bytes > disk.total / 10 || count > MOST_FILES || free < goal {
         let Some(oldest) = stay.pop() else { break };
         bytes -= oldest.size;
         free += oldest.size;
+        count -= 1;
         go.push(oldest);
     }
     let for_room = go.len() > before;
@@ -117,6 +136,8 @@ mod tests {
         Kept { at, size, file: file.into(), copy: format!("/{file}/{at}").into(), replaced, mine }
     }
 
+    const LATER: u64 = 1_000_000;
+
     fn times(go: &[Kept]) -> Vec<u64> {
         let mut all: Vec<u64> = go.iter().map(|k| k.at).collect();
         all.sort_unstable();
@@ -128,18 +149,27 @@ mod tests {
         let roomy = Disk { total: 1_000_000, free: 500_000 };
         // Ten versions of a file, and any number of files.
         let all: Vec<Kept> = (0..15).map(|at| kept(at, 1, "a", true, false)).chain((20..40).map(|at| kept(at, 1, "b", false, false))).collect();
-        let (go, for_room) = superfluous(all, roomy, 0);
+        let (go, for_room) = superfluous(all, roomy, 0, LATER);
         assert_eq!((times(&go), for_room), (vec![0, 1, 2, 3, 4], false));
         // A tenth of the disk, the oldest first, and never what only this
         // computer had.
         let all: Vec<Kept> = (0..10).map(|at| kept(at, 20_000, &at.to_string(), at % 2 == 0, at == 1)).collect();
-        let (go, for_room) = superfluous(all.clone(), roomy, 0);
+        let (go, for_room) = superfluous(all.clone(), roomy, 0, LATER);
         assert_eq!((times(&go), for_room), (vec![0, 2, 3, 4], true));
         // As many as are in the way of a new file.
         let full = Disk { total: 10_000_000, free: 500_000 };
-        assert_eq!(times(&superfluous(all.clone(), full, 0).0), Vec::<u64>::new());
-        assert_eq!(times(&superfluous(all.clone(), full, 30_000).0), [0, 2]);
-        assert_eq!(times(&superfluous(all, full, 1 << 40).0), [0, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(times(&superfluous(all.clone(), full, 0, LATER).0), Vec::<u64>::new());
+        assert_eq!(times(&superfluous(all.clone(), full, 30_000, LATER).0), [0, 2]);
+        // Not at all if that is not enough.
+        assert_eq!(times(&superfluous(all.clone(), full, 1 << 40, LATER).0), Vec::<u64>::new());
+        assert_eq!(times(&superfluous(all.clone(), full, 180_000, LATER).0), [0, 2, 3, 4, 5, 6, 7, 8, 9]);
+        // Enough for the file, but for no more than that.
+        assert_eq!(times(&superfluous(all.clone(), full, 560_000, LATER).0), [0, 2, 3, 4, 5, 6, 7, 8]);
+        // What was put there today stays.
+        assert_eq!(times(&superfluous(all.clone(), full, 30_000, 24 * 60 * 60).0), Vec::<u64>::new());
+        assert_eq!(times(&superfluous(all, roomy, 0, 24 * 60 * 60 + 3).0), [0, 2]);
+        let disk = Disk { total: 1_000_000_000_000, free: 1_500_000_000 };
+        assert_eq!(times(&superfluous(vec![kept(100, 3000, "thesis", false, false)], disk, 0, 200).0), Vec::<u64>::new());
     }
 
     #[test]
@@ -153,11 +183,13 @@ mod tests {
             fs::create_dir_all(parent(&copy)).unwrap();
             fs::write(copy, "x").unwrap();
         }
-        assert!(make_room(&state, 1 << 60).unwrap());
+        // Two bytes short of comfortable.
+        let disk = Disk { total: 1_000_000, free: 49_998 };
+        assert!(clear(&state, disk, 0).unwrap());
         let left = |what: &str| fs::read_dir(beside(&state, what)).map_or(0, Iterator::count);
         assert_eq!((left("removed"), left("replaced"), left("conflicts")), (0, 1, 1));
         assert!(beside(&state, "replaced").join("7-cc-mine/a/b").exists());
-        assert!(!make_room(&state, 1 << 60).unwrap());
+        assert!(!clear(&state, disk, 0).unwrap());
         fs::remove_dir_all(&base).unwrap();
     }
 }

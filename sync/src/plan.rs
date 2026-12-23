@@ -27,7 +27,7 @@ pub(crate) enum Act {
     /// The server's version comes here. If something else than the known
     /// version is in its place, that is kept as a conflict.
     Get,
-    /// Over the known version.
+    /// Over the known version, or the one listed.
     Send,
     SendNew,
     RemoveHere,
@@ -70,6 +70,8 @@ pub(crate) struct Plan {
     /// change brings them back.
     pub missing_here: Vec<u64>,
     pub missing_there: Vec<u64>,
+    /// Known files for which the server has another version.
+    pub replaced: Vec<u64>,
     /// Another round is needed after this one.
     pub again: bool,
 }
@@ -82,8 +84,9 @@ pub(crate) struct There {
     pub listed: HashMap<String, BTreeMap<String, Entry>>,
     /// Folders the server did not list. Nothing is known about them.
     pub failed: HashSet<String>,
-    /// By folder, names the server could say nothing about.
-    pub unreadable: HashMap<String, BTreeSet<String>>,
+    /// By folder, names that are to be left alone, and why: the server could
+    /// say nothing about them, or they cannot be here.
+    pub stuck: HashMap<String, BTreeMap<String, Trouble>>,
 }
 
 /// A folder here.
@@ -137,9 +140,16 @@ enum End {
     Stays,
 }
 
-/// `restore`: known files the person wants back, on whichever side they are
-/// missing.
-pub(crate) fn plan(tree: &Tree, here: &Here, there: &There, restore: &HashSet<u64>) -> Plan {
+/// What the person decided about known files.
+#[derive(Default)]
+pub(crate) struct Wanted {
+    /// To be put back on whichever side they are missing.
+    pub restore: HashSet<u64>,
+    /// This computer's version goes over the server's.
+    pub mine: HashSet<u64>,
+}
+
+pub(crate) fn plan(tree: &Tree, here: &Here, there: &There, wanted: &Wanted) -> Plan {
     let mut top = Dir::default();
     for (path, found) in here {
         let (mut at, mut names) = (&mut top, path.split('/').peekable());
@@ -154,7 +164,7 @@ pub(crate) fn plan(tree: &Tree, here: &Here, there: &There, restore: &HashSet<u6
             at = inner;
         }
     }
-    let mut planner = Planner { tree, there, restore, plan: Plan::default() };
+    let mut planner = Planner { tree, there, wanted, plan: Plan::default() };
     let inside = match there.listed.get("") {
         _ if there.failed.contains("") => {
             planner.trouble("", Trouble::Unlisted);
@@ -170,7 +180,7 @@ pub(crate) fn plan(tree: &Tree, here: &Here, there: &There, restore: &HashSet<u6
 struct Planner<'a> {
     tree: &'a Tree,
     there: &'a There,
-    restore: &'a HashSet<u64>,
+    wanted: &'a Wanted,
     plan: Plan,
 }
 
@@ -197,15 +207,15 @@ impl<'a> Planner<'a> {
             // look removed.
             names.extend(entries.keys().map(String::as_str).filter(|name| !passing(name)));
         }
-        let unreadable = if matches!(there, Inside::Listed(_)) { self.there.unreadable.get(path) } else { None };
-        names.extend(unreadable.into_iter().flatten().map(String::as_str).filter(|name| !passing(name)));
+        let stuck = if matches!(there, Inside::Listed(_)) { self.there.stuck.get(path) } else { None };
+        names.extend(stuck.into_iter().flat_map(BTreeMap::keys).map(String::as_str).filter(|name| !passing(name)));
         let mut end = End::Gone;
         for name in names {
-            let stuck = unreadable.is_some_and(|all| all.contains(name));
+            let stuck = stuck.and_then(|all| all.get(name));
             let path = if path.is_empty() { name.to_owned() } else { format!("{path}/{name}") };
             let number = known.and_then(|k| self.tree.find(k, name));
-            if stuck {
-                self.trouble(&path, Trouble::Unlisted);
+            if let Some(trouble) = stuck {
+                self.trouble(&path, *trouble);
                 end = end.max(End::Stuck);
                 continue;
             }
@@ -309,7 +319,7 @@ impl<'a> Planner<'a> {
     }
 
     fn known_file(&mut self, number: u64, seen: bool, path: &str, h: H<'_>, t: T<'a>) -> End {
-        let restore = self.restore.contains(&number);
+        let restore = self.wanted.restore.contains(&number);
         let (gone_here, gone_there) = (matches!(h, H::Missing | H::Folder(_)), matches!(t, T::Missing | T::Folder(_)));
         if gone_here {
             self.plan.missing_here.push(number);
@@ -318,8 +328,12 @@ impl<'a> Planner<'a> {
         if gone_there && seen {
             self.plan.missing_there.push(number);
         }
+        if matches!((h, t), (H::Same | H::File, T::File(_))) {
+            self.plan.replaced.push(number);
+        }
         let node = Some(number);
         match (h, t) {
+            (H::Same | H::File, T::File(entry)) if self.wanted.mine.contains(&number) => self.step(Act::Send, path, node, Some(entry)),
             (H::Same, T::Same) if seen => {}
             (H::Same, T::Same) => self.step(Act::Seen, path, node, None),
             (H::File, T::Same) => self.step(Act::Send, path, node, None),
@@ -363,7 +377,7 @@ impl<'a> Planner<'a> {
         };
         let (steps, removals, troubles) = (self.plan.steps.len(), self.plan.removals.len(), self.plan.troubles.len());
         let mut end = self.folder(Some(number), path, inner, inside.unwrap_or(Inside::Nothing));
-        if end == End::Gone && self.restore.contains(&number) {
+        if end == End::Gone && self.wanted.restore.contains(&number) {
             end = End::Stays;
         }
         let entry = if let T::Folder(entry) = t { Some(entry) } else { None };
@@ -411,7 +425,7 @@ mod tests {
         here: Side,
         there: Side,
         kept: Vec<u8>,
-        restore: HashSet<u64>,
+        wanted: Wanted,
         stuck: HashSet<String>,
     }
 
@@ -433,7 +447,7 @@ mod tests {
 
     impl World {
         fn new(known: &Side, here: Side, there: Side) -> Self {
-            let mut world = Self { tree: Tree::load(std::path::Path::new("/nowhere/at/all"), Some("x")).unwrap(), here, there, kept: Vec::new(), restore: HashSet::new(), stuck: HashSet::new() };
+            let mut world = Self { tree: Tree::load(std::path::Path::new("/nowhere/at/all"), Some("x")).unwrap(), here, there, kept: Vec::new(), wanted: Wanted::default(), stuck: HashSet::new() };
             for (path, thing) in known {
                 world.know(path, *thing, true);
             }
@@ -487,7 +501,7 @@ mod tests {
                     there.listed.insert(folder.to_owned(), inside);
                 }
             }
-            plan(&self.tree, &here, &there, &self.restore)
+            plan(&self.tree, &here, &there, &self.wanted)
         }
 
         /// Does what the plan says, and complains when it cannot be done.
@@ -714,7 +728,7 @@ mod tests {
                 let entry = Entry { name: "a".into(), entry_type: EntryType::Folder, etag: None, id: None, modified: None, can_write: true, can_remove: true, can_move: true, encrypted: false };
                 there.listed.insert(String::new(), BTreeMap::from([("a".to_owned(), entry)]));
             }
-            let plan = super::plan(&world.tree, &Here::new(), &there, &HashSet::new());
+            let plan = super::plan(&world.tree, &Here::new(), &there, &Wanted::default());
             assert_eq!((plan.steps.len(), plan.removals.len(), plan.troubles), (0, 0, vec![(failed.to_owned(), Trouble::Unlisted)]));
         }
     }
@@ -727,7 +741,7 @@ mod tests {
         there.listed.insert(String::new(), BTreeMap::from([entry("../up", false), entry("film.part", false), entry("secret", true), entry("fine", false)]));
         // A link here where the server has a file, and one that is only here.
         let here = Here::from([("fine".to_owned(), Found::Blocked(Why::NotAFile)), ("link".to_owned(), Found::Blocked(Why::NotAFile))]);
-        let plan = plan(&world.tree, &here, &there, &HashSet::new());
+        let plan = plan(&world.tree, &here, &there, &Wanted::default());
         assert_eq!((plan.steps, plan.removals), (vec![], vec![]));
         assert_eq!(plan.troubles, [("../up".to_owned(), Trouble::Name), ("fine".to_owned(), Trouble::Here(Why::NotAFile)), ("secret".to_owned(), Trouble::Encrypted)]);
     }
@@ -742,10 +756,25 @@ mod tests {
             let plan = world.plan(false);
             let (missing, none) = if gone_here { (&plan.missing_here, &plan.missing_there) } else { (&plan.missing_there, &plan.missing_here) };
             assert_eq!((missing.len(), none.len(), plan.removals.len(), plan.steps.len()), (2, 0, 5, 0));
-            world.restore = world.tree.iter().map(|(number, _)| number).collect();
+            world.wanted.restore = world.tree.iter().map(|(number, _)| number).collect();
             world.sync(false);
             assert_eq!((&world.here, &world.there), (&known, &known));
         }
+    }
+
+    /// The server has another version of everything, and the person says that
+    /// this is not wanted.
+    #[test]
+    fn mine_over_theirs() {
+        let known = side(&[("a", Folder), ("a/x", File(1)), ("y", File(2))]);
+        let mut world = World::new(&known, side(&[("a", Folder), ("a/x", File(1)), ("y", File(5))]), side(&[("a", Folder), ("a/x", File(8)), ("y", File(9))]));
+        assert_eq!(world.plan(false).replaced.len(), 2);
+        world.wanted.mine = world.tree.iter().map(|(number, _)| number).collect();
+        let plan = world.plan(false);
+        assert_eq!(plan.steps.iter().map(|s| (s.act, s.path.as_str(), s.entry.as_ref().and_then(|e| e.etag.clone()))).collect::<Vec<_>>(), [(Act::Send, "a/x", Some(tag(8))), (Act::Send, "y", Some(tag(9)))]);
+        world.carry_out(&plan);
+        assert_eq!(world.there, world.here);
+        assert_eq!(world.contents(), BTreeSet::from([1, 5]));
     }
 
     /// Sent, but never seen there: not removed here, sent again.

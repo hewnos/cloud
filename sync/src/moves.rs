@@ -145,7 +145,7 @@ impl<'a> Places<'a> {
         let mut at = ROOT;
         let mut folder = String::new();
         for name in path.split('/') {
-            if self.there.failed.contains(&folder) || self.unreadable(&folder, name) {
+            if self.there.failed.contains(&folder) || self.stuck(&folder, name) {
                 return None;
             }
             // Not listed: nothing in it changed.
@@ -168,14 +168,14 @@ impl<'a> Places<'a> {
         Some(path.to_owned())
     }
 
-    fn unreadable(&self, folder: &str, name: &str) -> bool {
-        self.there.unreadable.get(folder).is_some_and(|all| all.contains(name))
+    fn stuck(&self, folder: &str, name: &str) -> bool {
+        self.there.stuck.get(folder).is_some_and(|all| all.contains_key(name))
     }
 
     /// Whether the server has something at a path, as far as was listed.
     fn entry(&self, path: &str) -> Option<()> {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let there = self.there.listed.get(folder).is_some_and(|entries| entries.contains_key(name)) || self.unreadable(folder, name);
+        let there = self.there.listed.get(folder).is_some_and(|entries| entries.contains_key(name)) || self.stuck(folder, name);
         there.then_some(())
     }
 }

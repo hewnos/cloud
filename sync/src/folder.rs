@@ -89,6 +89,7 @@ pub enum Answer {
     Remove { side: Side },
     /// To `ManyRemovals`: remove nothing on this side. The items are put
     /// back on the other, where they are gone, however many runs it takes.
+    /// Files that would be replaced go over the server's versions.
     Restore { side: Side },
     /// To `OtherFolder` and `FolderTaken`: sync this folder from now on. Nothing is removed on
     /// either side. Where a file and its item differ, the server's version

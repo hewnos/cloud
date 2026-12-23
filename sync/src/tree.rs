@@ -32,13 +32,14 @@ use crate::http::Cancel;
 pub(crate) const ROOT: u64 = 0;
 /// Folders inside folders.
 pub(crate) const MAX_DEPTH: usize = 100;
-/// A file changed again so soon after it was read may look the same, since
-/// clocks move in steps. On some disks they are as coarse as two seconds.
-const FINE: i128 = 50_000_000;
-const COARSE: i128 = 2_000_000_000;
+/// A file changed again so soon after it was read may look the same. Clocks
+/// move in steps, on some disks of two seconds. And what a program writes
+/// through a mapping moves the times only once until the page is written to
+/// the disk, for which the system takes half a minute or a little more.
+const SETTLED: i128 = 60_000_000_000;
 
-/// What a file looks like without reading it. Every change of the contents
-/// sets `changed`, and programs cannot set it back.
+/// What a file looks like without reading it. A change of the contents sets
+/// `changed`, but see `SETTLED`, and programs cannot set it back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub size: u64,
@@ -62,7 +63,7 @@ impl Stamp {
     /// The stamp of a file that is as it was at `before`, if it is worth
     /// keeping.
     pub fn if_settled(before: &Metadata, file: &File) -> io::Result<Option<Self>> {
-        Ok(settled(before, file)?.flatten())
+        Ok(settled(before, file, SystemTime::now())?.flatten())
     }
 }
 
@@ -528,7 +529,7 @@ pub(crate) fn read_through(path: &Path, cancel: &Cancel) -> Result<Option<Found>
                 Err(e) => return Err(e),
             }
         }
-        Ok(Some(match settled(&before, &file)? {
+        Ok(Some(match settled(&before, &file, SystemTime::now())? {
             None => Found::Blocked(Why::Changing),
             Some(stamp) => Found::File { hash: sha.finalize().into(), stamp },
         }))
@@ -540,13 +541,13 @@ pub(crate) fn read_through(path: &Path, cancel: &Cancel) -> Result<Option<Found>
 
 /// `None` when the file changed since `before`. Its stamp is not worth
 /// keeping when it changed so lately that another change might not show.
-fn settled(before: &Metadata, file: &File) -> io::Result<Option<Option<Stamp>>> {
+fn settled(before: &Metadata, file: &File, now: SystemTime) -> io::Result<Option<Option<Stamp>>> {
     let stamp = Stamp::of(&file.metadata()?);
     if stamp != Stamp::of(before) {
         return Ok(None);
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
-    Ok(Some(Some(stamp).filter(|s| now - s.changed > if s.is_coarse() { COARSE } else { FINE })))
+    let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+    Ok(Some(Some(stamp).filter(|s| now - s.changed > SETTLED)))
 }
 
 #[cfg(test)]
@@ -783,15 +784,16 @@ mod tests {
         let first = room.look(&tree);
         // So soon after it was written the stamp is not good enough.
         assert!(matches!(first["a.txt"], Found::File { stamp: None, .. }));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let second = room.look(&tree);
-        assert!(matches!(second["a.txt"], Found::File { stamp: Some(_), .. }));
-        learn(&mut tree, &second);
+        let file = File::open(room.at("a.txt")).unwrap();
+        let before = file.metadata().unwrap();
+        let after = |seconds| settled(&before, &file, before.modified().unwrap() + std::time::Duration::from_secs(seconds)).unwrap().unwrap();
+        assert_eq!((after(59), after(61)), (None, Some(Stamp::of(&before))));
+        learn(&mut tree, &first);
         // To show that it is not read, the state is told another hash.
         let number = tree.find(ROOT, "a.txt").unwrap();
         let mut node = tree.get(number).unwrap().clone();
-        if let What::File { hash, .. } = &mut node.what {
-            *hash = [1; 32];
+        if let What::File { hash, stamp, .. } = &mut node.what {
+            (*hash, *stamp) = ([1; 32], after(61));
         }
         tree.set(number, node);
         assert!(matches!(room.look(&tree)["a.txt"], Found::File { hash, .. } if hash == [1; 32]));

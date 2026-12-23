@@ -25,6 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::{Advice, CWD, OFlags, RenameFlags, fadvise, renameat_with};
 use sha2::{Digest, Sha256};
 
+use crate::names::on_disk;
+
 pub(crate) type Hash = [u8; 32];
 
 /// A file half written, or not yet in use: `.hewn-sync.part`, and
@@ -135,8 +137,13 @@ impl Place {
         look_as(path, max, self.exact)
     }
 
+    /// Where the disk has a file of this name.
+    pub fn at(&self, file: &str) -> PathBuf {
+        self.folder.join(&*on_disk(&self.folder, file))
+    }
+
     pub fn look(&self, file: &str) -> io::Result<Look> {
-        self.view(&self.folder.join(file), self.max)
+        self.view(&self.at(file), self.max)
     }
 
     pub fn mark(&self) -> Option<Mark> {
@@ -180,7 +187,7 @@ impl Place {
     /// was written on this computer.
     pub fn put(&self, file: &str, fill: Fill<'_>, known: &[Hash], mine: bool) -> io::Result<Put> {
         let known = &Synced { known, mine };
-        let target = self.folder.join(file);
+        let target = self.at(file);
         if matches!(target.symlink_metadata(), Ok(m) if !m.is_file()) {
             return Ok(Put::NotAFile);
         }
@@ -257,7 +264,7 @@ impl Place {
     /// Moves a file to the removed files, but only with the contents that
     /// are known.
     pub fn take_away(&self, file: &str, known: &Hash) -> io::Result<Taken> {
-        let target = self.folder.join(file);
+        let target = self.at(file);
         match target.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Taken::Done),
             Err(e) => return Err(e),
@@ -358,7 +365,16 @@ impl Place {
     /// Gives a file or folder another name, perhaps in another folder, but
     /// never one that is taken. An edit saved in that moment goes along.
     pub fn rename(&self, file: &str, to: &Self, name: &str) -> io::Result<()> {
-        let (from, target) = (self.folder.join(file), to.folder.join(name));
+        let (from, target) = (self.at(file), to.folder.join(name));
+        // Other letters for the same: to the disk it is taken, by itself.
+        let number = |path: &Path| path.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+        if number(&from).is_some() && number(&from) == number(&to.at(name)) && self.folder == to.folder {
+            self.changed.set(true);
+            return fs::rename(&from, &target);
+        }
+        if number(&to.at(name)).is_some() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
         self.changed.set(true);
         to.changed.set(true);
         match renameat_with(CWD, &from, CWD, &target, RenameFlags::NOREPLACE) {
