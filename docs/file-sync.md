@@ -1,0 +1,49 @@
+# File sync: plan and progress
+
+In development. `hewn-sync` keeps calendars and contacts in step already; this adds files.
+
+## What it does
+
+A person picks folders on their server and a place for each on the computer. Every file in them is on the computer in full, so all programs can open them and they are there without a connection. Showing files that download when opened may come later.
+
+## Rules
+
+The same as for calendars and contacts, and for the same reasons:
+
+- A change on one side goes to the other. A change wins over a removal.
+- Changed on both sides: both versions stay, and the person chooses.
+- Nothing is deleted for good at once. What a sync removes or replaces here stays for thirty days, or until its room is needed; then the oldest goes first, and never the only version the server was not seen to have.
+- Many removals need an answer first. So does a folder that is not the one from the last time.
+- The server's version is replaced only if it is the one this computer knows (`If-Match`).
+- Links, pipes and devices are left alone, and nothing is ever written through a link.
+
+## What is different with files
+
+- Contents are never whole in memory: they stream between the disk and the connection.
+- A transfer has no limit in total, only on standing still.
+- Folders are inside folders. The server's tag of a folder changes when anything in it does, so only folders with a new tag are listed.
+- A file or folder that was renamed is known by the server's own number for it, or here by the file's number and contents, and is moved, not sent again.
+- A folder is removed only when everything in it was known and is gone, and it is empty. Its files go one by one, each with a check of its version.
+- Files are looked at for changes by size and times first, and read only when those differ.
+- Names that differ only in case, or that the other side cannot have, are reported and left alone.
+
+## What servers really do
+
+Tried with Nextcloud 34:
+
+- It checks `If-Match` for sending, moving and removing a file. For a folder it answers 412 whatever the tag is, right or wrong; the `If` header is no better.
+- A move keeps a file's tag and number. Removing goes to the trash.
+- A folder's tag changes when something deep inside it does.
+- Names it refuses: with a backslash or a line break and those ending in `.part` (400), `.htaccess` (500).
+
+## Steps
+
+- [x] 1. The server side of files: find an account's files, list a folder, get and send a file as a stream, make a folder, move, remove. Tests against a server that misbehaves and against Nextcloud.
+- [ ] 2. Many files at once: measure where the time goes and write to the disk less often without losing safety. This helps calendars and contacts too.
+- [ ] 3. The state for a tree of folders, and the looking for changes on this computer.
+- [ ] 4. Deciding: one function without disk or network from (known, here, there) to what is to be done, tested with every combination.
+- [ ] 5. Doing it, with every stop and every disk fault tested, as for calendars.
+- [ ] 6. Renames and moves on both sides.
+- [ ] 7. Room: the limit for kept versions, a full disk, a full server.
+- [ ] 8. Large files in pieces, which go on where they stopped.
+- [ ] 9. Tests at random against both real servers, then an independent review.

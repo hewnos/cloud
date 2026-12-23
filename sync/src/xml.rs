@@ -18,6 +18,8 @@ pub(crate) enum Ns {
     CalDav,
     CardDav,
     Apple,
+    OwnCloud,
+    Nextcloud,
     Other,
 }
 
@@ -124,6 +126,8 @@ fn known(ns: &ResolveResult<'_>) -> Ns {
             "urn:ietf:params:xml:ns:caldav" => Ns::CalDav,
             "urn:ietf:params:xml:ns:carddav" => Ns::CardDav,
             "http://apple.com/ns/ical/" => Ns::Apple,
+            "http://owncloud.org/ns" => Ns::OwnCloud,
+            "http://nextcloud.org/ns" => Ns::Nextcloud,
             _ => Ns::Other,
         },
         _ => Ns::Other,

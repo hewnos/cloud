@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::http::{Answer, Call, Http, Options, Secret, check, strong};
 use crate::xml::{self, Element, Ns, escape};
 
-const NAMESPACES: &str = r#"xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="urn:ietf:params:xml:ns:carddav" xmlns:i="http://apple.com/ns/ical/""#;
+const NAMESPACES: &str = r#"xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="urn:ietf:params:xml:ns:carddav" xmlns:i="http://apple.com/ns/ical/" xmlns:o="http://owncloud.org/ns" xmlns:n="http://nextcloud.org/ns""#;
 /// Items asked for in one request.
 const BATCH: usize = 50;
 
@@ -70,7 +70,7 @@ pub enum Changes {
 
 /// One account on one server. Calls block; use it from a thread of its own.
 pub struct Client {
-    http: Http,
+    pub(crate) http: Http,
 }
 
 impl Client {
@@ -126,7 +126,7 @@ impl Client {
 
     /// Where the server keeps what it knows about this account. Mostly one
     /// place; two when calendars and contacts are separate services.
-    fn principals(&self) -> Result<Vec<Url>> {
+    pub(crate) fn principals(&self) -> Result<Vec<Url>> {
         let home = self.http.home();
         let mut found: Vec<Url> = Vec::new();
         let mut elsewhere = None;
@@ -403,7 +403,7 @@ impl Client {
         if usable_name(name) { Ok(item(&url, name)) } else { Err(Error::Address("the item's name cannot be used")) }
     }
 
-    fn propfind(&self, url: &Url, depth: u8, props: &str) -> Result<Answer> {
+    pub(crate) fn propfind(&self, url: &Url, depth: u8, props: &str) -> Result<Answer> {
         self.ask("PROPFIND", url, depth, format!("<d:propfind {NAMESPACES}><d:prop>{props}</d:prop></d:propfind>"))
     }
 
@@ -427,10 +427,10 @@ fn settle(changed: Vec<Listed>, removed: Vec<String>) -> (Vec<Listed>, Vec<Strin
     (changed.into_iter().map(|(name, etag)| Listed { name, etag }).collect(), removed)
 }
 
-struct Multistatus(Element);
+pub(crate) struct Multistatus(Element);
 
 impl Multistatus {
-    fn responses(&self) -> impl Iterator<Item = Response<'_>> {
+    pub(crate) fn responses(&self) -> impl Iterator<Item = Response<'_>> {
         self.0.all(Ns::Dav, "response").filter_map(|element| {
             let href = element.child_text(Ns::Dav, "href")?;
             let status = element.child_text(Ns::Dav, "status").and_then(code);
@@ -439,22 +439,22 @@ impl Multistatus {
     }
 }
 
-struct Response<'a> {
+pub(crate) struct Response<'a> {
     element: &'a Element,
-    href: &'a str,
-    status: Option<u16>,
+    pub href: &'a str,
+    pub status: Option<u16>,
 }
 
 impl<'a> Response<'a> {
     /// A property the server gave with a good status.
-    fn found(&self, ns: Ns, name: &str) -> Option<&'a Element> {
+    pub(crate) fn found(&self, ns: Ns, name: &str) -> Option<&'a Element> {
         self.element
             .all(Ns::Dav, "propstat")
             .filter(|p| p.child_text(Ns::Dav, "status").and_then(code).is_none_or(|s| (200..300).contains(&s)))
             .find_map(|p| p.child(Ns::Dav, "prop")?.child(ns, name))
     }
 
-    fn etag(&self) -> Option<String> {
+    pub(crate) fn etag(&self) -> Option<String> {
         self.found(Ns::Dav, "getetag").and_then(|e| strong(&e.text))
     }
 }
@@ -464,7 +464,7 @@ fn code(status: &str) -> Option<u16> {
     status.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
-fn multistatus(answer: &Answer) -> Result<Multistatus> {
+pub(crate) fn multistatus(answer: &Answer) -> Result<Multistatus> {
     if answer.status != 207 {
         return Err(Error::BadAnswer("not a list"));
     }

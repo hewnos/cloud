@@ -206,3 +206,69 @@ fn several_contacts_in_one_file() {
         println!("{address}: {answer:?}, cards kept: {kept:?}");
     }
 }
+
+#[test]
+fn files_on_nextcloud() {
+    if !on() {
+        return;
+    }
+    let client = client(NEXTCLOUD);
+    let root = client.files().unwrap();
+    assert!(root.ends_with("/remote.php/dav/files/anna/"), "{root}");
+    // However the person typed the address.
+    assert_eq!(self::client(&format!("{NEXTCLOUD}/apps/files/")).files().unwrap(), root);
+    let find = |folder: &str, name: &str| client.folder(folder).unwrap().entries.into_iter().find(|e| e.name == name);
+    let base = format!("files {}", std::process::id());
+    client.make_folder(&root, &base).unwrap();
+    assert_eq!(client.make_folder(&root, &base), Err(Error::ChangedOnServer));
+    let folder = format!("{root}{}/", base.replace(' ', "%20"));
+    assert_eq!(client.make_folder(&format!("{folder}missing/"), "x"), Err(Error::NotFound));
+
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(&base);
+    let big: Vec<u8> = (0..30_000_000_u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    std::fs::write(&path, &big).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let size = big.len() as u64;
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let name = "Urlaub & Träume #1 100%.jpg";
+    let etag = client.send_file(&folder, name, Only::New, &file, size, Some(modified)).unwrap().expect("a tag");
+    let entry = find(&folder, name).unwrap();
+    assert_eq!((entry.etag.as_ref(), entry.entry_type, entry.modified), (Some(&etag), EntryType::File { size: Some(size) }, Some(modified)));
+    assert!(entry.can_write && entry.can_remove && entry.can_move && entry.id.is_some());
+    let mut got = Vec::new();
+    client.get_file(&folder, &entry, &mut got).unwrap();
+    assert!(got == big);
+
+    // Never over what this computer does not know.
+    assert_eq!(client.send_file(&folder, name, Only::New, &file, size, None), Err(Error::ChangedOnServer));
+    assert_eq!(client.send_file(&folder, name, Only::Version("\"x\""), &file, 5, None), Err(Error::ChangedOnServer));
+    assert_eq!(client.send_file(&format!("{folder}missing/"), name, Only::New, &file, 5, None), Err(Error::NotFound));
+    let newer = client.send_file(&folder, name, Only::Version(&etag), &file, 5, None).unwrap().expect("a tag");
+    assert_ne!(newer, etag);
+    assert_eq!(client.get_file(&folder, &entry, &mut Vec::new()), Err(Error::ChangedOnServer));
+
+    // A move keeps the number and the tag, and goes over nothing.
+    client.make_folder(&folder, "inner").unwrap();
+    let inner = format!("{folder}inner/");
+    let before = find(&root, &base).unwrap().etag;
+    let now = find(&folder, name).unwrap();
+    assert_eq!(client.move_entry(&folder, &entry, &inner, "b.jpg"), Err(Error::ChangedOnServer), "an old version");
+    client.move_entry(&folder, &now, &inner, "b.jpg").unwrap();
+    let moved = find(&inner, "b.jpg").unwrap();
+    assert_eq!((&moved.id, &moved.etag), (&entry.id, &Some(newer)));
+    client.send_file(&folder, "c.jpg", Only::New, &file, 1, None).unwrap();
+    assert_eq!(client.move_entry(&inner, &moved, &folder, "c.jpg"), Err(Error::ChangedOnServer), "over another");
+    // A folder's tag changes with what is deep inside it.
+    assert_ne!(find(&root, &base).unwrap().etag, before);
+
+    client.move_entry(&folder, &find(&folder, "inner").unwrap(), &folder, "renamed").unwrap();
+    let renamed = format!("{folder}renamed/");
+    assert_eq!(client.remove_empty_folder(&folder, "renamed"), Err(Error::ChangedOnServer));
+    assert_eq!(client.remove_file(&renamed, &Entry { etag: entry.etag, ..moved.clone() }), Err(Error::ChangedOnServer));
+    client.remove_file(&renamed, &moved).unwrap();
+    client.remove_empty_folder(&folder, "renamed").unwrap();
+    client.remove_file(&folder, &find(&folder, "c.jpg").unwrap()).unwrap();
+    client.remove_empty_folder(&root, &base).unwrap();
+    assert_eq!(client.folder(&folder), Err(Error::NotFound));
+    std::fs::remove_file(path).unwrap();
+}

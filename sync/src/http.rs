@@ -2,12 +2,14 @@
 //! One place for every request: who may be asked, how long it may take and
 //! how much may come back.
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ureq::http::{Request, header};
+use ureq::{AsSendBody, SendBody};
+use ureq::http::{Request, Response, header};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector, TcpConnector};
 use url::Url;
@@ -78,7 +80,8 @@ pub struct Options {
     pub allow_plain_http_to_this_computer: bool,
     /// For a connection to be made.
     pub connect_timeout: Duration,
-    /// For one whole request with its answer.
+    /// For one whole request with its answer. For sending or getting a file:
+    /// how long it may stand still.
     pub request_timeout: Duration,
     /// Largest answer, in bytes.
     pub max_answer: usize,
@@ -106,6 +109,9 @@ impl Default for Options {
     }
 }
 
+/// From this size on the server is asked first whether it takes a file.
+const WAIT_FROM: u64 = 1 << 20;
+
 /// A week: a server may not ask for more, nor for numbers that break a
 /// caller's clock.
 const MAX_WAIT: u64 = 7 * 24 * 60 * 60;
@@ -123,6 +129,16 @@ pub(crate) struct Answer {
     pub body: Vec<u8>,
     /// Where the answer came from, after redirects.
     pub url: Url,
+}
+
+/// What goes out with a request.
+#[derive(Clone, Copy)]
+enum Out<'a> {
+    Bytes(&'a [u8]),
+    /// So many bytes from its start.
+    File(&'a File, u64),
+    /// Nothing, but the answer may be long.
+    NothingLong,
 }
 
 pub(crate) struct Http {
@@ -179,6 +195,51 @@ impl Http {
     /// Sends a request and follows redirects within the allowed hosts.
     /// Every status is returned; see [`check`].
     pub fn send(&self, url: &Url, call: &Call<'_>) -> Result<Answer> {
+        let (response, url) = self.open(url, call, Out::Bytes(&call.body))?;
+        self.answer(response, url)
+    }
+
+    /// The same with a file as the body, which is read as it is sent. A
+    /// transfer may take as long as it needs, but not stand still for longer
+    /// than `request_timeout`.
+    pub fn send_file(&self, url: &Url, call: &Call<'_>, file: &File, size: u64) -> Result<Answer> {
+        let (response, url) = self.open(url, call, Out::File(file, size))?;
+        self.answer(response, url)
+    }
+
+    /// Asks for a file and writes it to `to` as it arrives: `size` bytes if
+    /// that is known, and never more. The time limit is as in `send_file`.
+    pub fn get_file(&self, url: &Url, call: &Call<'_>, size: Option<u64>, to: &mut dyn Write) -> Result<Answer> {
+        let (mut response, url) = self.open(url, call, Out::NothingLong)?;
+        if response.status().as_u16() != 200 {
+            return self.answer(response, url);
+        }
+        let mut left = size.unwrap_or(u64::MAX);
+        let etag = etag(&response);
+        let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
+        let mut piece = vec![0; 64 << 10];
+        loop {
+            self.options.cancel.check()?;
+            match reader.read(&mut piece) {
+                Ok(0) if left > 0 && size.is_some() => return Err(Error::BadAnswer("a file cut short")),
+                Ok(0) => return Ok(Answer { status: 200, etag, body: Vec::new(), url }),
+                Ok(n) => {
+                    left = left.checked_sub(n as u64).ok_or(Error::BadAnswer("a file longer than it said"))?;
+                    to.write_all(&piece[..n])?;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(failed(ureq::Error::from(e), &url)),
+            }
+        }
+    }
+
+    fn answer(&self, mut response: Response<ureq::Body>, url: Url) -> Result<Answer> {
+        let body = self.read(response.body_mut(), &url)?;
+        Ok(Answer { status: response.status().as_u16(), etag: etag(&response), body, url })
+    }
+
+    /// Up to the point where the answer's body begins.
+    fn open(&self, url: &Url, call: &Call<'_>, out: Out<'_>) -> Result<(Response<ureq::Body>, Url)> {
         let mut url = url.clone();
         for _ in 0..6 {
             self.options.cancel.check()?;
@@ -192,8 +253,25 @@ impl Http {
                 value.set_sensitive(true);
                 request = request.header(header::AUTHORIZATION, value);
             }
-            let request = request.body(call.body.as_slice()).map_err(|_| Error::Address("it cannot be sent"))?;
-            let mut response = self.agent.run(request).map_err(|e| failed(e, &url))?;
+            const UNSENDABLE: Error = Error::Address("it cannot be sent");
+            let response = match out {
+                Out::Bytes(bytes) => self.agent.run(request.body(bytes).map_err(|_| UNSENDABLE)?).map_err(|e| failed(e, &url))?,
+                Out::File(file, size) => {
+                    let mut body = Outgoing { file, left: size, cancel: &self.options.cancel, trouble: None };
+                    body.file.rewind()?;
+                    request = request.header(header::CONTENT_LENGTH, size);
+                    if size > WAIT_FROM {
+                        // So a refusal comes before the contents are sent.
+                        request = request.header(header::EXPECT, "100-continue");
+                    }
+                    let result = self.agent.run(self.long(request.body(SendBody::from_reader(&mut body)).map_err(|_| UNSENDABLE)?, size));
+                    match (result, body.trouble) {
+                        (_, Some(trouble)) => return Err(trouble),
+                        (result, None) => result.map_err(|e| failed(e, &url))?,
+                    }
+                }
+                Out::NothingLong => self.agent.run(self.long(request.body(()).map_err(|_| UNSENDABLE)?, 0)).map_err(|e| failed(e, &url))?,
+            };
             let status = response.status().as_u16();
             let text = |name: header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
             if matches!(status, 301 | 302 | 307 | 308) {
@@ -214,11 +292,18 @@ impl Http {
                 }
                 _ => {}
             }
-            let etag = text(header::ETAG).and_then(|t| strong(&t));
-            let body = self.read(response.body_mut(), &url)?;
-            return Ok(Answer { status, etag, body, url });
+            return Ok((response, url));
         }
         Err(Error::BadAnswer("too many redirects"))
+    }
+
+    /// May take any time in total, but not stand still. After `sent` bytes
+    /// the answer may take longer: some megabytes can still be on their way
+    /// when the last one was handed over, and the server has to store them.
+    fn long<T: AsSendBody>(&self, request: Request<T>, sent: u64) -> Request<T> {
+        let still = self.options.request_timeout;
+        let answer = if sent > 0 { still.saturating_mul(4).saturating_add(Duration::from_secs(sent >> 20)) } else { still };
+        self.agent.configure_request(request).timeout_global(None).timeout_per_read(Some(answer)).timeout_per_write(Some(still)).build()
     }
 
     fn read(&self, body: &mut ureq::Body, url: &Url) -> Result<Vec<u8>> {
@@ -237,6 +322,41 @@ impl Http {
             }
         }
     }
+}
+
+/// A file on its way out. What goes wrong with it is told apart from what
+/// goes wrong with the connection.
+struct Outgoing<'a> {
+    file: &'a File,
+    left: u64,
+    cancel: &'a Cancel,
+    trouble: Option<Error>,
+}
+
+impl Read for Outgoing<'_> {
+    fn read(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
+        let most = piece.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let result: Result<usize> = match self.cancel.check() {
+            Err(e) => Err(e),
+            Ok(()) if most == 0 => return Ok(0),
+            Ok(()) => match self.file.read(&mut piece[..most]) {
+                // Somebody made it shorter meanwhile.
+                Ok(0) => Err(Error::Disk(ErrorKind::UnexpectedEof)),
+                Ok(n) => {
+                    self.left -= n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => return Err(e),
+                Err(e) => Err(e.into()),
+            },
+        };
+        self.trouble = result.err();
+        Err(ErrorKind::Other.into())
+    }
+}
+
+fn etag(response: &Response<ureq::Body>) -> Option<String> {
+    strong(response.headers().get(header::ETAG)?.to_str().ok()?)
 }
 
 /// What a status means where nothing more special applies.
