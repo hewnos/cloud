@@ -4257,7 +4257,7 @@ fn r7_many_broken_items_go_after_a_week() {
     let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
     data.lock().unwrap().poisons = names[..14].to_vec();
     names[..14].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mended")));
-    for _ in 0..9 {
+    for _ in 0..11 {
         let _ = a.sync_with(Answer::None);
         a.change_state(|state| {
             for since in state["unread"].as_object_mut().unwrap().values_mut() {
