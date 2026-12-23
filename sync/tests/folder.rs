@@ -240,6 +240,10 @@ fn one(stream: TcpStream, data: &mut Data) {
         "PUT" if data.drops_uids || data.changes_uids => {
             let uid = if data.changes_uids { format!("UID:own{}\r\n", data.count) } else { String::new() };
             let text: String = body.split_inclusive('\n').map(|l| if l.starts_with("UID:") { uid.clone() } else { l.to_owned() }).collect();
+            if data.rewrites {
+                data.put(&name, &text.replace("END:VCALENDAR", "X-SERVER:was here\r\nEND:VCALENDAR"));
+                return drop(write!(reader.get_mut(), "HTTP/1.1 201 X\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+            }
             data.put(&name, &text);
             (201, format!("ETag: \"{}\"\r\n", data.count), String::new())
         }
@@ -4303,4 +4307,30 @@ fn r7_many_broken_items_go_after_a_week() {
     }
     let mended = data.lock().unwrap().items.values().filter(|i| i.1.contains("mended")).count();
     assert_eq!(mended, 14);
+}
+
+/// A server that writes a new item in its own way, UID and all, and says so
+/// by giving no tag: that is no conflict.
+#[test]
+fn r7_an_item_written_anew_while_it_is_sent() {
+    let (data, a, _) = start(3);
+    a.sync();
+    (data.lock().unwrap().changes_uids, data.lock().unwrap().rewrites) = (true, true);
+    a.write("lunch.ics", &event("lunch", "x"));
+    a.sync();
+    a.sync();
+    assert!(a.text("lunch.ics").contains("UID:own") && a.text("lunch.ics").contains("X-SERVER"));
+    assert_eq!((a.copies().len(), a.files().len(), a.sync()), (0, 4, nothing()));
+}
+
+/// Ten that fail, and no other had to wait: each is a problem of its own.
+#[test]
+fn r7_ten_broken_items_and_no_other() {
+    let (data, a, _) = start(20);
+    a.sync();
+    a.sync();
+    let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+    data.lock().unwrap().poisons = names[..10].to_vec();
+    names[..10].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mine")));
+    assert_eq!(a.sync().problems.len(), 10);
 }
