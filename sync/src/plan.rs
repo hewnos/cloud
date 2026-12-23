@@ -70,8 +70,8 @@ pub(crate) struct Plan {
     /// change brings them back.
     pub missing_here: Vec<u64>,
     pub missing_there: Vec<u64>,
-    /// Known files for which the server has another version.
-    pub replaced: Vec<u64>,
+    /// Known files for which the server has another version, with its tag.
+    pub replaced: Vec<(u64, String)>,
     /// Another round is needed after this one.
     pub again: bool,
 }
@@ -145,8 +145,9 @@ enum End {
 pub(crate) struct Wanted {
     /// To be put back on whichever side they are missing.
     pub restore: HashSet<u64>,
-    /// This computer's version goes over the server's.
-    pub mine: HashSet<u64>,
+    /// This computer's version goes over the server's with this tag, and over
+    /// no other.
+    pub mine: HashMap<u64, String>,
 }
 
 pub(crate) fn plan(tree: &Tree, here: &Here, there: &There, wanted: &Wanted) -> Plan {
@@ -265,7 +266,7 @@ impl<'a> Planner<'a> {
         }
         match known {
             None => self.unknown(path, h, t),
-            Some((number, What::File { seen, .. })) => self.known_file(number, *seen, path, h, t),
+            Some((number, What::File { seen, etag, .. })) => self.known_file(number, *seen, !etag.is_empty(), path, h, t),
             Some((number, What::Folder { .. })) => self.known_folder(number, path, h, t),
         }
     }
@@ -318,7 +319,7 @@ impl<'a> Planner<'a> {
         End::Stays
     }
 
-    fn known_file(&mut self, number: u64, seen: bool, path: &str, h: H<'_>, t: T<'a>) -> End {
+    fn known_file(&mut self, number: u64, seen: bool, tagged: bool, path: &str, h: H<'_>, t: T<'a>) -> End {
         let restore = self.wanted.restore.contains(&number);
         let (gone_here, gone_there) = (matches!(h, H::Missing | H::Folder(_)), matches!(t, T::Missing | T::Folder(_)));
         if gone_here {
@@ -328,12 +329,14 @@ impl<'a> Planner<'a> {
         if gone_there && seen {
             self.plan.missing_there.push(number);
         }
-        if matches!((h, t), (H::Same | H::File, T::File(_))) {
-            self.plan.replaced.push(number);
+        // One without a known tag was sent from here to a server that does
+        // not tell tags at once: most likely this is it.
+        if tagged && let (H::Same | H::File, T::File(Entry { etag: Some(etag), .. })) = (h, t) {
+            self.plan.replaced.push((number, etag.clone()));
         }
         let node = Some(number);
         match (h, t) {
-            (H::Same | H::File, T::File(entry)) if self.wanted.mine.contains(&number) => self.step(Act::Send, path, node, Some(entry)),
+            (H::Same | H::File, T::File(entry)) if self.wanted.mine.contains_key(&number) && self.wanted.mine.get(&number) == entry.etag.as_ref() => self.step(Act::Send, path, node, Some(entry)),
             (H::Same, T::Same) if seen => {}
             (H::Same, T::Same) => self.step(Act::Seen, path, node, None),
             (H::File, T::Same) => self.step(Act::Send, path, node, None),
@@ -769,7 +772,8 @@ mod tests {
         let known = side(&[("a", Folder), ("a/x", File(1)), ("y", File(2))]);
         let mut world = World::new(&known, side(&[("a", Folder), ("a/x", File(1)), ("y", File(5))]), side(&[("a", Folder), ("a/x", File(8)), ("y", File(9))]));
         assert_eq!(world.plan(false).replaced.len(), 2);
-        world.wanted.mine = world.tree.iter().map(|(number, _)| number).collect();
+        let etags = [("a/x", tag(8)), ("y", tag(9))].map(|(path, tag)| (path.split('/').fold(ROOT, |at, name| world.tree.find(at, name).unwrap()), tag));
+        world.wanted.mine = etags.into();
         let plan = world.plan(false);
         assert_eq!(plan.steps.iter().map(|s| (s.act, s.path.as_str(), s.entry.as_ref().and_then(|e| e.etag.clone()))).collect::<Vec<_>>(), [(Act::Send, "a/x", Some(tag(8))), (Act::Send, "y", Some(tag(9)))]);
         world.carry_out(&plan);

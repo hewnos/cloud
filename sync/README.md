@@ -80,7 +80,7 @@ Good to know:
 - The first sync reads every file that is on both sides already, from the server as well.
 - A file that is written all the time, such as a disk of a virtual machine, is reported as `changed-meanwhile`. Where a large file goes in pieces (Nextcloud), it is never put together from two versions. Elsewhere, and for a small file, a half written version may be sent; the next sync sends it again.
 - On a disk that takes `Readme` and `readme` for one name (FAT, exFAT, many network folders) only one of them can be here. The other is reported as `unusable-name` and stays as it is on the server. Tried with a stand-in for such a disk (`--features pretend-fat`), not yet on a real one.
-- `ManyRemovals` also comes when nearly all files have other contents on the server: all of five or more, or more than half and at least twenty. `Answer::Remove` takes the server's, `Answer::Restore` sends the ones here over them.
+- `ManyRemovals` also comes when nearly all files have other contents on the server: all of five or more, or more than half and at least twenty. `Answer::Remove` takes the server's, `Answer::Restore` sends the ones here over them. Both hold for the versions of the question and no later ones. The other way there is no question: many files changed here at once are sent.
 - On a plain WebDAV server every folder is listed at each sync, and a file that was sent is read back once: such a server does not say what its version is.
 - Nextcloud's end-to-end encrypted folders are left alone (`encrypted`).
 

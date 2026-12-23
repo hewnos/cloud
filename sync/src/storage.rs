@@ -295,7 +295,11 @@ impl Client {
             return Err(Error::BadAnswer("not a file"));
         }
         let headers = vec![("If-Match", entry.etag.clone().ok_or(NO_VERSION)?)];
-        check(self.http.send(&self.inside(folder, &entry.name)?, &Call { method: "DELETE", headers, body: Vec::new() })?.status)
+        match self.http.send(&self.inside(folder, &entry.name)?, &Call { method: "DELETE", headers, body: Vec::new() })?.status {
+            // It is still there, or some of it.
+            207 => Err(Error::Forbidden),
+            status => check(status),
+        }
     }
 
     /// Removes a folder that is empty; `ChangedOnServer` when it is not.

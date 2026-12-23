@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -69,7 +69,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, rules: Rules::default(), looked: Here::new(), unsent: HashMap::new(), forbidden: HashSet::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, rules: Rules::default(), looked: Here::new(), unsent: HashMap::new(), held: Vec::new(), strays: None, forbidden: HashSet::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
@@ -199,7 +199,12 @@ struct Run<'a> {
     /// The folder as this round found it.
     looked: Here,
     /// Contents of new files that did not get to the server in this round.
-    unsent: HashMap<Hash, usize>,
+    unsent: HashMap<Hash, Vec<String>>,
+    /// Contents here under names that are left alone.
+    held: Vec<(Hash, String)>,
+    /// The disk's numbers of files here that are not synced in this round,
+    /// with their paths; looked up when first needed.
+    strays: Option<HashMap<u64, String>>,
     /// Contents at paths where the server allows nothing to be done.
     forbidden: HashSet<Hash>,
     unsaved: usize,
@@ -233,7 +238,8 @@ impl Run<'_> {
             self.raced.clear();
             let mut here = look_around(&path_of(&self.top), &self.tree, self.client.options().max_items, &self.client.options().cancel)?;
             let mut there = self.list(whole)?;
-            let respell = straighten(self.rules, &self.tree, &mut here, &mut there);
+            let (respell, held) = straighten(self.rules, &self.tree, &mut here, &mut there);
+            self.held = held;
             self.adopt(&here, &there);
             if move_rounds < MOVE_ROUNDS {
                 move_rounds += 1;
@@ -258,6 +264,7 @@ impl Run<'_> {
                 self.fail(path, trouble_reason(*trouble));
             }
             self.looked = here;
+            self.strays = None;
             self.carry_out(&plan)?;
             for (path, tag) in std::mem::take(&mut self.tags) {
                 // Before another round nothing is done: it must see all this
@@ -345,6 +352,14 @@ impl Run<'_> {
         let mut count = 0;
         let mut open = vec![String::new()];
         let mut busy = 0;
+        // Folders with a file the server was not seen to have.
+        let mut doubtful = HashSet::new();
+        for (_, node) in self.tree.iter().filter(|(_, node)| matches!(node.what, What::File { seen: false, .. })) {
+            let mut at = node.parent;
+            while at != ROOT && doubtful.insert(at) {
+                at = self.tree.get(at).map_or(ROOT, |n| n.parent);
+            }
+        }
         while let Some(path) = open.pop() {
             let list = match self.client.folder(&self.client.below(&self.remote, &path)?) {
                 Ok(list) => list,
@@ -365,7 +380,8 @@ impl Run<'_> {
                 return Err(Error::TooLarge);
             }
             if list.skipped > 0 {
-                self.report.problems.push(Problem { file: path.clone(), reason: ProblemReason::UnusableName });
+                // The folder is not done with, so it is said each time.
+                self.fail(&path, ProblemReason::UnusableName);
             }
             if !list.unreadable.is_empty() {
                 there.stuck.insert(path.clone(), list.unreadable.into_iter().map(|name| (name, Trouble::Unlisted)).collect());
@@ -377,7 +393,7 @@ impl Run<'_> {
                     let node = self.number(&inner).and_then(|n| self.tree.get(n));
                     // Only Nextcloud and its like, which number their files,
                     // give a folder a new tag for a change deep inside it.
-                    let same = !whole && entry.id.is_some() && matches!(node, Some(Node { what: What::Folder { done: Some(done), .. }, .. }) if entry.etag.as_ref() == Some(done));
+                    let same = !whole && !self.number(&inner).is_some_and(|n| doubtful.contains(&n)) && entry.id.is_some() && matches!(node, Some(Node { what: What::Folder { done: Some(done), .. }, .. }) if entry.etag.as_ref() == Some(done));
                     if inner.split('/').count() > MAX_DEPTH {
                         there.failed.insert(inner);
                     } else if !same {
@@ -409,12 +425,14 @@ impl Run<'_> {
             }
             self.report.moved.push((from.clone(), to.clone()));
             any = true;
+            self.halves_moved(from, to);
+            self.one_done()?;
         }
         Ok(any)
     }
 
     fn wanted(&self) -> Wanted {
-        Wanted { restore: self.numbers("restore"), mine: self.numbers("mine") }
+        Wanted { restore: self.numbers("restore"), mine: self.versions("mine") }
     }
 
     /// Notes with each file what the person answered, before anything can
@@ -429,9 +447,11 @@ impl Run<'_> {
         if question["side"] == side_word(side) {
             let numbers = question["items"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<_>>();
             self.add_numbers(what, &numbers);
-            let replaced = question["replaced"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<_>>();
-            if !replaced.is_empty() {
-                self.add_numbers(if what == "restore" { "mine" } else { "remove" }, &replaced);
+            // Only about the versions of the question, not about later ones.
+            if question["replaced"].as_array().is_some_and(|all| !all.is_empty()) {
+                let (these, others) = if what == "restore" { ("mine", "theirs") } else { ("theirs", "mine") };
+                self.tree.set_note(these, question["replaced"].clone());
+                self.tree.set_note(others, Value::Null);
             }
             self.tree.set_note("question", Value::Null);
         }
@@ -448,21 +468,37 @@ impl Run<'_> {
         self.tree.set_note(what, all.into());
     }
 
+    /// Files with the tags of the server's versions that an answer is about.
+    fn versions(&self, what: &str) -> HashMap<u64, String> {
+        self.tree.note(what).as_array().into_iter().flatten().filter_map(|v| Some((v[0].as_u64()?, v[1].as_str()?.to_owned()))).collect()
+    }
+
+    fn keep_versions(&mut self, what: &str, keep: impl Fn(u64, &str) -> bool) {
+        let left: Vec<Value> = self.tree.note(what).as_array().into_iter().flatten().filter(|v| v[0].as_u64().zip(v[1].as_str()).is_some_and(|(n, etag)| keep(n, etag))).cloned().collect();
+        self.tree.set_note(what, if left.is_empty() { Value::Null } else { left.into() });
+    }
+
     /// A decision is about something that is missing. What is back, or gone
     /// for good, is like any other.
     fn settle_decisions(&mut self, plan: &Plan) {
-        let left: HashSet<u64> = if self.undone.is_empty() { HashSet::new() } else { plan.missing_here.iter().chain(&plan.missing_there).chain(&plan.replaced).copied().collect() };
-        for what in ["remove", "restore", "mine"] {
+        let left: HashSet<u64> = if self.undone.is_empty() { HashSet::new() } else { plan.missing_here.iter().chain(&plan.missing_there).copied().collect() };
+        for what in ["remove", "restore"] {
             let mut still: Vec<u64> = self.numbers(what).into_iter().filter(|n| left.contains(n) && self.tree.get(*n).is_some()).collect();
             still.sort_unstable();
             self.tree.set_note(what, if still.is_empty() { Value::Null } else { still.into() });
+        }
+        // These wait only while the server still has the same version.
+        let waiting: HashSet<&(u64, String)> = if self.undone.is_empty() { HashSet::new() } else { plan.replaced.iter().collect() };
+        for what in ["mine", "theirs"] {
+            self.keep_versions(what, |n, etag| waiting.contains(&(n, etag.to_owned())));
         }
     }
 
     /// Stops before an unusual share of the files on one side would go.
     fn question(&mut self, plan: &Plan) -> Result<()> {
         let total = self.tree.iter().filter(|(_, node)| matches!(node.what, What::File { .. })).count();
-        let agreed: HashSet<u64> = &(&self.numbers("remove") | &self.numbers("restore")) | &self.numbers("mine");
+        let agreed: HashSet<u64> = &self.numbers("remove") | &self.numbers("restore");
+        let answered: HashSet<(u64, String)> = self.versions("mine").into_iter().chain(self.versions("theirs")).collect();
         self.tree.set_note("question", Value::Null);
         for (side, missing) in [(Side::ThisComputer, &plan.missing_there), (Side::Server, &plan.missing_here)] {
             let all = going(plan, side);
@@ -473,7 +509,7 @@ impl Run<'_> {
             // Another account behind the same address, a backup put back, or
             // everything made unreadable by a bad program: then nearly all
             // files have other contents there.
-            let replaced: Vec<u64> = if side == Side::ThisComputer { plan.replaced.iter().filter(|n| !agreed.contains(n)).copied().collect() } else { Vec::new() };
+            let replaced: Vec<&(u64, String)> = if side == Side::ThisComputer { plan.replaced.iter().filter(|version| !answered.contains(version)).collect() } else { Vec::new() };
             let other = replaced.len() >= 5 && replaced.len() == total || replaced.len() >= 20 && replaced.len() * 2 > total;
             if other || count > 0 && (missing.len() == total && total > 1 || unusual(past.1 + open, past.0)) {
                 let replaced = if other { replaced } else { Vec::new() };
@@ -538,7 +574,19 @@ impl Run<'_> {
         let mut any = false;
         // Folders made on the way, which neither look showed.
         let mut made = HashSet::new();
-        for step in moves(&self.tree, here, there, &self.immovable) {
+        let mut all = moves(&self.tree, here, there, &self.immovable);
+        // Moved and with other contents, nearly all of them: more likely
+        // another server that counts from one again. That is a question.
+        let odd = |m: &Move| {
+            let (folder, name) = split(&m.to);
+            m.side == Some(Side::ThisComputer) && matches!((self.tree.get(m.number).map(|n| &n.what), there.listed.get(folder).and_then(|e| e.get(name))), (Some(What::File { etag, .. }), Some(entry)) if !etag.is_empty() && entry.etag.as_ref() != Some(etag))
+        };
+        let total = self.tree.iter().filter(|(_, node)| matches!(node.what, What::File { .. })).count();
+        let count = all.iter().filter(|m| odd(m)).count();
+        if count >= 5 && count * 2 > total {
+            all.retain(|m| !odd(m));
+        }
+        for step in all {
             self.client.options().cancel.check()?;
             let (folder, _) = split(&step.to);
             let around = match step.side {
@@ -558,6 +606,9 @@ impl Run<'_> {
                 continue;
             };
             self.count_on()?;
+            if let Some(before) = self.tree.names(step.number).map(|names| names.join("/")) {
+                self.halves_moved(&before, &step.to);
+            }
             self.tree.set(step.number, Node { parent, name: split(&step.to).1.to_owned(), ..node });
             if step.side.is_some() {
                 self.report.moved.push((step.from, step.to));
@@ -654,8 +705,12 @@ impl Run<'_> {
         self.forbidden.clear();
         for step in plan.steps.iter().filter(|step| step.act == Act::SendNew) {
             if let Some(Found::File { hash, .. }) = self.looked.get(&step.path) {
-                *self.unsent.entry(*hash).or_default() += 1;
+                self.unsent.entry(*hash).or_default().push(step.path.clone());
             }
+        }
+        let held = plan.troubles.iter().filter_map(|(path, _)| if let Some(Found::File { hash, .. }) = self.looked.get(path) { Some((*hash, path.clone())) } else { None });
+        for (hash, path) in held.chain(std::mem::take(&mut self.held)).collect::<Vec<_>>() {
+            self.unsent.entry(hash).or_default().push(path);
         }
         for step in &plan.steps {
             self.client.options().cancel.check()?;
@@ -796,6 +851,19 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// The server has something else than its tags told of.
+    fn look_again(&mut self, path: &str) {
+        let mut at = split(path).0;
+        while !at.is_empty() {
+            if let Some((number, node)) = self.number(at).and_then(|n| Some((n, self.tree.get(n)?.clone())))
+                && let What::Folder { inode, .. } = node.what
+            {
+                self.tree.set(number, Node { what: What::Folder { done: None, inode }, ..node });
+            }
+            at = split(at).0;
+        }
+    }
+
     /// What to do after the server said no.
     fn refused(&mut self, path: &str, e: Error) -> Result<()> {
         if e == Error::Forbidden {
@@ -805,7 +873,10 @@ impl Run<'_> {
             self.forbidden.extend(hashes);
         }
         match e {
-            Error::ChangedOnServer | Error::NotFound => self.race(path),
+            Error::ChangedOnServer | Error::NotFound => {
+                self.look_again(path);
+                self.race(path);
+            }
             Error::ServerFull => {
                 self.too_large_there = Some(0);
                 self.fail(path, ProblemReason::Server(Error::ServerFull));
@@ -1026,6 +1097,17 @@ impl Run<'_> {
         true
     }
 
+    /// A folder has another name, and with it the half files in it.
+    fn halves_moved(&mut self, from: &str, to: &str) {
+        let Some(mut all) = self.tree.note("partial").as_array().cloned() else { return };
+        for its in &mut all {
+            if let Some(rest) = its["file"].as_str().and_then(|f| f.strip_prefix(from)).filter(|rest| rest.starts_with('/')) {
+                its["file"] = format!("{to}{rest}").into();
+            }
+        }
+        self.tree.set_note("partial", all.into());
+    }
+
     /// Nobody waits for these halves any more. They are of earlier runs: one
     /// that leaves a half ends there.
     fn drop_partial(&mut self) {
@@ -1075,6 +1157,16 @@ impl Run<'_> {
         }
         let (folder, name) = split(&step.path);
         let known = step.node.and_then(|n| self.tree.get(n)).and_then(|n| if let What::File { hash, seen, .. } = n.what { Some((hash, seen)) } else { None });
+        // Something the server's list did not show as this one: another way
+        // to write it, by a rule of the disk that is not known here.
+        if self.rules.folds && step.node.is_none() {
+            let taken = self.room(folder).is_ok_and(|room| room.place.at(name).symlink_metadata().is_ok() && !crate::names::is_listed(&room.place.folder, name));
+            if taken {
+                let _ = fs::remove_file(&ready.path);
+                self.fail(&step.path, ProblemReason::UnusableName);
+                return Ok(());
+            }
+        }
         // One the server was never seen to have may be the only one.
         let (known, mine): (Vec<Hash>, bool) = (known.iter().map(|k| k.0).collect(), known.is_some_and(|k| !k.1));
         let (hash, part) = (ready.hash, ready.path.clone());
@@ -1143,9 +1235,12 @@ impl Run<'_> {
         if let Some((number, its, stamp)) = known
             && its == hash
             && step.entry.is_some()
-            && !etag.is_empty()
             && !self.numbers("restore").contains(&number)
         {
+            if etag.is_empty() {
+                self.fail(&step.path, ProblemReason::NoVersions);
+                return Ok(true);
+            }
             self.count_on()?;
             self.set(&step.path, step.node, entry.id.clone(), What::File { hash, stamp, etag, seen: true });
             self.race(&step.path);
@@ -1227,9 +1322,9 @@ impl Run<'_> {
         self.set(&step.path, step.node, None, What::File { hash, stamp, etag: etag.unwrap_or_default(), seen: false });
         self.report.sent.push(step.path.clone());
         if let Some(Found::File { hash, .. }) = self.looked.get(&step.path)
-            && let Some(count) = self.unsent.get_mut(hash)
+            && let Some(paths) = self.unsent.get_mut(hash)
         {
-            *count = count.saturating_sub(1);
+            paths.retain(|p| *p != step.path);
         }
         Ok(())
     }
@@ -1275,17 +1370,22 @@ impl Run<'_> {
             let same = !folds || fs::read_dir(&room.place.folder).is_ok_and(|mut all| all.any(spelled));
             same && room.place.at(name).symlink_metadata().is_ok_and(|m| if was_file { m.is_file() } else { m.is_dir() })
         });
+        let known_hash = self.tree.get(number).and_then(|n| if let What::File { hash, .. } = n.what { Some(hash) } else { None });
+        // By its number on the disk, or by its contents.
+        let renamed = if back || !was_file { None } else { self.stray(number).or_else(|| self.unsent.get(&known_hash?)?.first().cloned()) };
         let from = self.client.below(&self.remote, folder)?;
         let removed = match self.tree.get(number).map(|n| n.what.clone()) {
             _ if back => return self.raced(&step.path),
-            // It has another name here now, and the server did not take that
-            // one. What it has is the only copy there.
-            Some(What::File { hash, .. }) if self.unsent.get(&hash).is_some_and(|n| *n > 0) => {
-                if self.forbidden.contains(&hash) {
+            // It has another name here now, and that did not get to the
+            // server: what the server has is the only copy there.
+            _ if renamed.is_some() => {
+                let hashes = [self.looked.get(renamed.as_deref().unwrap_or_default()).and_then(|found| if let Found::File { hash, .. } = found { Some(*hash) } else { None }), known_hash];
+                if hashes.iter().flatten().any(|hash| self.forbidden.contains(hash)) {
                     // Where nothing may be changed, it comes back.
                     self.add_numbers("restore", &[number]);
                     return self.raced(&step.path);
                 }
+                self.hold(number, renamed);
                 self.leave(&step.path);
                 return Ok(());
             }
@@ -1321,6 +1421,46 @@ impl Run<'_> {
             }
             Err(e) => self.refused(&step.path, e),
         }
+    }
+
+    /// Where a known file is here now, if it has a name that did not get to
+    /// the server: one that nobody can use or that the server refuses, or it
+    /// is written all the time.
+    fn stray(&mut self, number: u64) -> Option<String> {
+        if self.strays.is_none() {
+            self.strays = Some(self.find_strays());
+        }
+        let inode = if let Some(What::File { stamp: Some(stamp), .. }) = self.tree.get(number).map(|n| &n.what) { Some(stamp.inode) } else { None };
+        let by_number = inode.and_then(|inode| self.strays.as_ref()?.get(&inode)).filter(|path| self.number(path).is_none());
+        // From an earlier run. Saved anew since, it has another number.
+        let from_before = || self.tree.note("held").as_array()?.iter().find(|h| h[0] == number)?[1].as_str().filter(|path| self.looked.contains_key(*path) && self.number(path).is_none()).map(str::to_owned);
+        by_number.cloned().or_else(from_before)
+    }
+
+    fn find_strays(&self) -> HashMap<u64, String> {
+        let is_stray = |path: &str| matches!(self.looked.get(path), Some(Found::Blocked(_) | Found::File { .. })) && self.number(path).is_none();
+        let folders: HashSet<&str> = self.looked.keys().filter(|path| is_stray(path)).map(|path| split(path).0).collect();
+        let mut found = HashMap::new();
+        for folder in folders {
+            let Ok(open) = below(&self.top, folder) else { continue };
+            for entry in fs::read_dir(path_of(&open)).into_iter().flatten().flatten() {
+                // As `look_around` writes what is no text.
+                let path = join(folder, &entry.file_name().to_string_lossy());
+                if is_stray(&path) && entry.file_type().is_ok_and(|t| t.is_file()) {
+                    found.insert(entry.ino(), path);
+                }
+            }
+        }
+        found
+    }
+
+    /// Remembers under which name a file is here that the server still has
+    /// under another.
+    fn hold(&mut self, number: u64, path: Option<String>) {
+        let mut all: Vec<Value> = self.tree.note("held").as_array().cloned().unwrap_or_default();
+        all.retain(|h| h[0] != number && h[0].as_u64().is_some_and(|n| self.tree.get(n).is_some()));
+        all.extend(path.map(|p| json!([number, p])));
+        self.tree.set_note("held", all.into());
     }
 
     /// Gives what is here a name that is free, with a number.
@@ -1581,7 +1721,10 @@ pub(crate) fn stop(folder: &Path, state: &Path, stopping: &Path, keep_files: boo
 
 fn take_all_away(top: &OwnedFd, state: &Path, tree: &Tree) -> Result<()> {
     // The server may have lost these.
-    let doubtful: HashSet<u64> = ["remove", "restore"].iter().flat_map(|what| tree.note(what).as_array().cloned().unwrap_or_default()).chain(tree.note("question")["items"].as_array().cloned().unwrap_or_default()).filter_map(|n| n.as_u64()).collect();
+    let question = tree.note("question");
+    let lists = [tree.note("remove"), tree.note("restore"), tree.note("mine"), &question["items"], &question["replaced"]];
+    // A number, or a number and a version.
+    let doubtful: HashSet<u64> = lists.iter().filter_map(|list| list.as_array()).flatten().filter_map(|v| v.as_u64().or_else(|| v[0].as_u64())).collect();
     let mut folders: Vec<(u64, String)> = tree.iter().filter(|(_, node)| matches!(node.what, What::Folder { .. })).filter_map(|(number, _)| Some((number, tree.names(number)?.join("/")))).collect();
     folders.push((ROOT, String::new()));
     // Those inside others first.

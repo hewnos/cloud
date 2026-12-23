@@ -95,7 +95,9 @@ pub struct Options {
     /// server can (Nextcloud), and go on where they stopped. Nextcloud wants
     /// at least five megabytes and at most a hundred.
     pub piece: u64,
-    /// Most bytes one sync may get, so that a server cannot fill the disk.
+    /// Most bytes one sync of calendars or contacts may get, so that a server
+    /// cannot fill the disk. For files the limit is the room on the disk, less
+    /// a reserve.
     pub max_sync: u64,
     pub cancel: Cancel,
 }
