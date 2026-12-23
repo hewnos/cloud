@@ -1647,3 +1647,28 @@ fn getting_goes_on_where_it_stopped() {
     a.sync();
     quiet(&data, &a);
 }
+
+/// How long many small files take:
+/// `cargo test --release --test files -- --ignored --nocapture how_long`.
+#[test]
+#[ignore = "measures only"]
+fn how_long() {
+    let count: usize = std::env::var("HEWN_SYNC_ITEMS").map_or(2000, |s| s.parse().unwrap());
+    let names: Vec<String> = (0..count).map(|i| format!("{}/{}/{i}.txt", i % 10, i % 100)).collect();
+    let (data, a) = start(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let time = |what: &str| {
+        let start = std::time::Instant::now();
+        a.agree().unwrap();
+        println!("{what}: {:.1} s, {:.2} ms for each", start.elapsed().as_secs_f32(), start.elapsed().as_secs_f32() * 1000.0 / count as f32);
+    };
+    time("all new");
+    time("nothing to do");
+    names.iter().for_each(|name| data.lock().unwrap().put(name, b"changed there"));
+    time("all changed there");
+    names.iter().for_each(|name| a.write(name, "changed here"));
+    time("all changed here");
+    (0..10).for_each(|i| fs::rename(a.file(&i.to_string()), a.file(&format!("moved {i}"))).unwrap());
+    time("ten folders renamed here");
+    names.iter().for_each(|name| fs::remove_file(a.file(&format!("moved {name}"))).unwrap());
+    time("all removed here");
+}

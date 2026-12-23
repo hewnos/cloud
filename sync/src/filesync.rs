@@ -452,8 +452,8 @@ impl Run<'_> {
         (of, count)
     }
 
-    fn count_removal(&mut self, side: Side, number: u64) {
-        if !self.numbers("remove").contains(&number) {
+    fn count_removal(&mut self, side: Side, number: u64, agreed: &HashSet<u64>) {
+        if !agreed.contains(&number) {
             let what = format!("removed_{}", side_word(side));
             let mut note = self.tree.note(&what).clone();
             note[2] = (note[2].as_u64().unwrap_or(0) + 1).into();
@@ -619,6 +619,7 @@ impl Run<'_> {
             self.one_done()?;
         }
         self.flush()?;
+        let agreed = self.numbers("remove");
         for step in &plan.removals {
             self.client.options().cancel.check()?;
             let Some(number) = step.node else { continue };
@@ -628,8 +629,8 @@ impl Run<'_> {
                 continue;
             }
             match step.act {
-                Act::RemoveHere => self.remove_here(step, number)?,
-                Act::RemoveThere => self.remove_there(step, number)?,
+                Act::RemoveHere => self.remove_here(step, number, &agreed)?,
+                Act::RemoveThere => self.remove_there(step, number, &agreed)?,
                 _ => {
                     self.count_on()?;
                     self.tree.forget(number);
@@ -1087,7 +1088,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn remove_here(&mut self, step: &Step, number: u64) -> Result<()> {
+    fn remove_here(&mut self, step: &Step, number: u64, agreed: &HashSet<u64>) -> Result<()> {
         self.count_on()?;
         let (folder, name) = split(&step.path);
         let What::File { hash, .. } = self.tree.get(number).map_or(What::Folder { done: None, inode: None }, |n| n.what.clone()) else {
@@ -1106,7 +1107,7 @@ impl Run<'_> {
         };
         match taken {
             Ok(Taken::Done) => {
-                self.count_removal(Side::ThisComputer, number);
+                self.count_removal(Side::ThisComputer, number, agreed);
                 self.tree.forget(number);
                 self.report.removed_here.push(step.path.clone());
             }
@@ -1116,7 +1117,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn remove_there(&mut self, step: &Step, number: u64) -> Result<()> {
+    fn remove_there(&mut self, step: &Step, number: u64, agreed: &HashSet<u64>) -> Result<()> {
         let (folder, name) = split(&step.path);
         // Many programs save by removing and writing anew. Something of the
         // other type in its place does not bring it back.
@@ -1139,7 +1140,7 @@ impl Run<'_> {
             Ok(()) | Err(Error::NotFound) => {
                 self.count_on()?;
                 if was_file {
-                    self.count_removal(Side::Server, number);
+                    self.count_removal(Side::Server, number, agreed);
                     self.report.removed_there.push(step.path.clone());
                 }
                 self.tree.forget(number);
