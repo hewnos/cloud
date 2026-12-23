@@ -13,6 +13,8 @@ mod files;
 mod folder;
 mod http;
 mod login;
+#[allow(dead_code)] // Used from the next step of file sync on.
+mod plan;
 mod shape;
 mod storage;
 mod tls;
