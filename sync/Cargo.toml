@@ -3,7 +3,7 @@ name = "hewn-sync"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Keeps calendars and contacts in step with a server that speaks CalDAV and CardDAV, such as Nextcloud. No user interface, no stored passwords."
+description = "Keeps calendars, contacts and files in step with a server that speaks CalDAV, CardDAV and WebDAV, such as Nextcloud. No user interface, no stored passwords."
 publish = false
 
 [dependencies]

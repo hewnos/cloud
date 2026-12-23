@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Keeps calendars and contacts in step with a server people already have,
-//! such as Nextcloud, through CalDAV and CardDAV. Files, through WebDAV, are
-//! being built: see `docs/file-sync.md`.
+//! Keeps calendars, contacts and folders of files in step with a server
+//! people already have, such as Nextcloud, through CalDAV, CardDAV and
+//! WebDAV. Start with [`Client`], [`sync_folder`] and [`sync_files`].
 //!
 //! The library has no user interface, writes no log and stores no password.
 //! It starts no threads of its own; ureq uses one for each name lookup. Calls block, within the time limits in [`Options`].

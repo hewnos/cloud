@@ -59,5 +59,5 @@ Nextcloud 34:
 - [x] 8. Large files in pieces, which go on where they stopped, in both directions.
 - [ ] 9. The last checks.
   - [x] Two computers at random against real Nextcloud and a plain WebDAV server (Apache).
-  - [ ] What the README says about files.
+  - [x] What the README says about files.
   - [ ] An independent review.

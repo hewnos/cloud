@@ -1,6 +1,6 @@
 # hewn-sync
 
-A Rust library that keeps calendars and contacts in step with a server people already have, such as Nextcloud, through the open standards CalDAV and CardDAV. Hewn OS uses it; other programs may too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
+A Rust library that keeps calendars, contacts and folders of files in step with a server people already have, such as Nextcloud, through the open standards CalDAV, CardDAV and WebDAV. In development. Hewn OS uses it; other programs may too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
 
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
@@ -10,6 +10,7 @@ It has no user interface, writes no log and stores no password. It starts no thr
 - Signs in to Nextcloud through the web browser, so the program gets a password of its own and never sees the person's real one.
 - Lists what changed since the last time, reads items, and writes or removes one only if nobody else changed it meanwhile.
 - Keeps a folder and a calendar or address book the same, with one `.ics` or `.vcf` file for each item (`sync_folder`).
+- Keeps a folder with files of any type, and folders in it, the same as one on the server (`sync_files`).
 
 Try it: `cargo run --example look -- cloud.example.com`
 
@@ -53,7 +54,32 @@ On the disk:
 
 A run that changes nothing writes nothing to the folder. After the computer's clock jumped, the thirty days start again.
 
-Not there yet: files and photos, making or renaming calendars, and a push from the server when something changes.
+Not there yet: making or renaming calendars, and a push from the server when something changes.
+
+## How a folder of files is synced
+
+`Client::files` gives the address of all of an account's files, `Client::folder` what is in a folder. `sync_files` keeps one of them and a folder here the same, in full: every file is on this computer. What is said above holds here too: the questions, the mark in the folder, conflicts, what is kept and for how long. The same functions show and settle it all (`status`, `conflicts`, `settle`, `removed_files`, `replaced_files`, `put_back`, `stop_syncing`, `delete_copies`); files are named by their path in the folder.
+
+What is different:
+
+- Every byte counts, line ends too. Whether a file changed is seen by its size, times and number on the disk; only one that looks different is read.
+- What was renamed or moved on one side is moved on the other (`Report::moved`). What is in doubt is removed and sent again.
+- A folder goes only when it is empty. If something not synced is still in it here, it stays (`not-empty`).
+- Where a file and a folder have one name, the server's keeps it and the other gets a number.
+- Links, pipes and other drives inside the folder are left alone, and nothing is written through a link. Files of the moment are not synced: `.part`, `.crdownload`, `.swp`, `.~lock.…#`, `~$…`, `.nfs…`, `.Trash-…`.
+- A new version of a file keeps the permissions of the old one. Permissions, owners and extended attributes are not synced; the time of the last change is.
+- Files over ten megabytes (`Options::piece`) go to Nextcloud in pieces. A broken transfer goes on where it stopped, in both directions. A transfer may take any time, but not stand still longer than `Options::request_timeout`.
+- Kept versions take a tenth of the disk at most, ten for each file, and make way when the disk is nearly full. Conflicts stay, and so does what the server was never seen to have.
+- A file that does not fit, here or on the server, is a problem of its own; smaller ones go on. The run then ends with `Disk(StorageFull)` or `ServerFull`.
+
+Good to know:
+
+- The first sync reads every file that is on both sides already, from the server as well.
+- A file that is written all the time, such as a disk of a virtual machine, is reported as `changed-meanwhile` and never sent while it changes. A small one may be sent half written; the next sync sends it again.
+- On a plain WebDAV server every folder is listed at each sync, and a file that was sent is read back once: such a server does not say what its version is.
+- Nextcloud's end-to-end encrypted folders are left alone (`encrypted`).
+
+`docs/file-sync.md` in this repository has the plan and what was found out about servers.
 
 ## What servers really do
 
@@ -89,6 +115,6 @@ About the folder, for people and for programs that work in it:
 
 ## Tests
 
-`cargo test` needs nothing else. `HEWN_SYNC_SEEDS=400` makes the random test longer. `cargo test --test folder -- --ignored --test-threads=1 r3_` stops a sync at every step and lets every call to the disk fail once; it needs `strace` and takes a while. For the tests against real servers, see `../testbed/`.
+`cargo test` needs nothing else. `HEWN_SYNC_SEEDS=400` makes the random test longer. `cargo test --test folder -- --ignored --test-threads=1 r3_`, and `cargo test --test files -- --ignored --test-threads=1` for files, stops a sync at every step and lets every call to the disk fail once; it needs `strace` and takes a while. For the tests against real servers, see `../testbed/`.
 
 What no test can show: servers that ignore `If-Match`, and real power cuts.
