@@ -1797,3 +1797,39 @@ fn another_synced_folder_in_its_place() {
     assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
     assert_eq!(data.lock().unwrap().all()["x"].as_deref(), Some(&b"first x"[..]));
 }
+
+/// What the server may not have stays here when syncing is stopped: sent but
+/// not seen there yet, and missing there while a question is open.
+#[test]
+fn what_the_server_may_not_have_stays_when_stopping() {
+    let names = ["a", "b", "c", "d", "e", "f", "g"];
+    let (data, a) = start(&names);
+    a.sync();
+    a.write("new", "sent a moment ago");
+    a.sync();
+    names[..5].iter().for_each(|n| data.lock().unwrap().remove(n));
+    assert!(a.sync_with(Answer::None).is_err());
+    let left = stop_syncing(&a.folder(), &a.state(), false).unwrap();
+    // The new one too: that run ended with the question.
+    assert_eq!(left, ["a", "b", "c", "d", "e", "new"]);
+
+    let (_data, a) = start(&names);
+    a.sync();
+    a.write("new", "sent a moment ago");
+    a.sync();
+    assert_eq!(stop_syncing(&a.folder(), &a.state(), false).unwrap(), ["new"]);
+    assert_eq!(a.read("new"), "sent a moment ago");
+}
+
+/// A server that says "changed" each time: the run ends and says so.
+#[test]
+fn a_server_that_never_agrees() {
+    let (data, a) = start(&["x"]);
+    a.sync();
+    a.write("x", "mine");
+    data.lock().unwrap().refuses = Some(("PUT x".into(), 412));
+    assert_eq!(a.sync().problems, [Problem { file: "x".into(), reason: ProblemReason::ChangedMeanwhile }]);
+    data.lock().unwrap().refuses = None;
+    a.sync();
+    quiet(&data, &a);
+}
