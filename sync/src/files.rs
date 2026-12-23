@@ -578,6 +578,11 @@ pub(crate) fn removed_at(group: &str) -> Option<u64> {
     group.split_once('-')?.0.parse().ok()
 }
 
+/// Whether a group holds a version that was written on this computer.
+pub(crate) fn is_mine(group: &str) -> bool {
+    group.ends_with(MINE)
+}
+
 pub(crate) fn seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

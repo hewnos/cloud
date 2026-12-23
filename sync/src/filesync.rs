@@ -27,6 +27,7 @@ use crate::folder::{Answer, Conflict, KEEP_REMOVED, LastError, Problem, ProblemR
 use crate::http::Cancel;
 use crate::moves::{Move, moves};
 use crate::plan::{Act, Plan, Step, There, Trouble, plan};
+use crate::room::{Disk, make_room, same_disk};
 use crate::storage::{Entry, EntryType, Only};
 use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, look_around, passing, usable_here};
 
@@ -67,12 +68,14 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), raced: Vec::new(), no_room: false, immovable: HashSet::new() };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
     let finished = run.flush();
     let result = result.and(finished);
+    // Only a run that changed something can have left too much.
+    let result = if run.counted { result.and(run.trim(0)) } else { result };
     match &result {
         Ok(()) => {
             run.tree.set_note("last_success", now.into());
@@ -203,8 +206,11 @@ struct Run<'a> {
     undone: HashSet<String>,
     /// What changed while the run was at work.
     raced: Vec<String>,
-    /// The server is full. Everything but sending goes on.
-    no_room: bool,
+    /// The server is full for files of this size and larger. Smaller ones
+    /// and all else go on.
+    too_large_there: Option<u64>,
+    /// Something did not fit on this disk. All else goes on.
+    full_here: bool,
     /// What could not be moved in this run. It is removed and sent.
     immovable: HashSet<u64>,
 }
@@ -265,7 +271,11 @@ impl Run<'_> {
         // It never came to rest: say what it was about.
         let raced = std::mem::take(&mut self.raced);
         self.report.problems.extend(raced.into_iter().map(|file| Problem { file, reason: ProblemReason::ChangedMeanwhile }));
-        if self.no_room { Err(Error::ServerFull) } else { Ok(()) }
+        match (self.full_here, self.too_large_there) {
+            (true, _) => Err(Error::Disk(ErrorKind::StorageFull)),
+            (_, Some(_)) => Err(Error::ServerFull),
+            _ => Ok(()),
+        }
     }
 
     /// Makes sure that this is the folder of the last time, or makes it the
@@ -716,7 +726,7 @@ impl Run<'_> {
         match e {
             Error::ChangedOnServer | Error::NotFound => self.race(path),
             Error::ServerFull => {
-                self.no_room = true;
+                self.too_large_there = Some(0);
                 self.fail(path, ProblemReason::Server(Error::ServerFull));
             }
             Error::Disk(kind) => self.disk(path, &kind.into())?,
@@ -768,7 +778,7 @@ impl Run<'_> {
     }
 
     fn make_there(&mut self, step: &Step) -> Result<()> {
-        if self.no_room {
+        if self.too_large_there == Some(0) {
             self.fail(&step.path, ProblemReason::Server(Error::ServerFull));
             return Ok(());
         }
@@ -783,6 +793,38 @@ impl Run<'_> {
         }
     }
 
+    /// Whether a file of this size fits, if need be after old versions made
+    /// way for it.
+    fn fits(&mut self, size: u64) -> Result<bool> {
+        let top = path_of(&self.top);
+        let enough = |disk: Disk| disk.free >= size.saturating_add(disk.spare());
+        if enough(Disk::of(&top)?) {
+            return Ok(true);
+        }
+        if !same_disk(&top, parent(self.state)) {
+            return Ok(false);
+        }
+        // Not in vain: only if it fits then.
+        let disk = Disk::of(&top)?;
+        if size.saturating_add(disk.spare()) > disk.total {
+            return Ok(false);
+        }
+        self.trim(size)?;
+        Ok(enough(Disk::of(&top)?))
+    }
+
+    fn trim(&mut self, want: u64) -> Result<()> {
+        if make_room(self.state, want)? {
+            self.tree.set_note("copies_dropped", seconds().into());
+        }
+        Ok(())
+    }
+
+    fn no_room_here(&mut self, path: &str) {
+        self.full_here = true;
+        self.fail(path, ProblemReason::Disk(ErrorKind::StorageFull));
+    }
+
     /// Gets a file and lays it beside its place.
     fn get(&mut self, step: &Step) -> Result<()> {
         self.count_on()?;
@@ -794,6 +836,11 @@ impl Run<'_> {
             (None, Some(What::File { etag, .. })) => Entry { name: name.to_owned(), entry_type: EntryType::File { size: None }, etag: Some(etag).filter(|e| !e.is_empty()), id: None, modified: None, can_write: true, can_remove: true, can_move: true, encrypted: false },
             _ => return Ok(()),
         };
+        let size = if let EntryType::File { size } = entry.entry_type { size.unwrap_or(0) } else { 0 };
+        if !self.fits(size)? {
+            self.no_room_here(&step.path);
+            return Ok(());
+        }
         let from = self.client.below(&self.remote, folder)?;
         self.parts += 1;
         let part = format!(".hewn-sync.{}.part", self.parts);
@@ -819,7 +866,11 @@ impl Run<'_> {
         let (hash, size) = (Hash::from(to.sha.finalize()), to.size);
         if let Err(e) = got {
             let _ = fs::remove_file(&path);
-            return self.refused(&step.path, e);
+            // Somebody else was faster to fill the disk.
+            return if is_full(&e) {
+                self.no_room_here(&step.path);
+                Ok(())
+            } else { self.refused(&step.path, e) };
         }
         if let Some(time) = entry.modified {
             let _ = file.set_modified(time);
@@ -852,13 +903,18 @@ impl Run<'_> {
         let Arrival { step, entry, file, ready, .. } = arrival;
         if let Err(e) = file.sync_all() {
             let _ = fs::remove_file(&ready.path);
-            return self.disk(&step.path, &e);
+            return if is_full(&Error::Disk(e.kind())) {
+                self.no_room_here(&step.path);
+                Ok(())
+            } else { self.disk(&step.path, &e) };
         }
         let (folder, name) = split(&step.path);
-        let known: Vec<Hash> = step.node.and_then(|n| self.tree.get(n)).and_then(|n| if let What::File { hash, .. } = n.what { Some(hash) } else { None }).into_iter().collect();
+        let known = step.node.and_then(|n| self.tree.get(n)).and_then(|n| if let What::File { hash, seen, .. } = n.what { Some((hash, seen)) } else { None });
+        // One the server was never seen to have may be the only one.
+        let (known, mine): (Vec<Hash>, bool) = (known.iter().map(|k| k.0).collect(), known.is_some_and(|k| !k.1));
         let (hash, part) = (ready.hash, ready.path.clone());
         let put = match self.room(folder) {
-            Ok(room) => room.place.put(name, Fill::Ready(ready), &known, false),
+            Ok(room) => room.place.put(name, Fill::Ready(ready), &known, mine),
             Err(e) => Err(e),
         };
         match put {
@@ -884,10 +940,6 @@ impl Run<'_> {
 
     fn send(&mut self, step: &Step) -> Result<()> {
         let (folder, name) = split(&step.path);
-        if self.no_room {
-            self.fail(&step.path, ProblemReason::Server(Error::ServerFull));
-            return Ok(());
-        }
         let known = step.node.and_then(|n| self.tree.get(n)).map(|n| n.what.clone());
         let only = match (step.act, &known) {
             (Act::SendNew, _) => Only::New,
@@ -909,9 +961,19 @@ impl Run<'_> {
             Err(e) => return self.disk(&step.path, &e),
             Ok(opened) => opened,
         };
+        let size = before.len();
+        if self.too_large_there.is_some_and(|refused| size >= refused) {
+            self.fail(&step.path, ProblemReason::Server(Error::ServerFull));
+            return Ok(());
+        }
         let to = self.client.below(&self.remote, folder)?;
-        let (etag, hash) = match self.client.send_file(&to, name, only, &file, before.len(), before.modified().ok()) {
+        let (etag, hash) = match self.client.send_file(&to, name, only, &file, size, before.modified().ok()) {
             Ok(sent) => sent,
+            Err(Error::ServerFull) => {
+                self.too_large_there = Some(size);
+                self.fail(&step.path, ProblemReason::Server(Error::ServerFull));
+                return Ok(());
+            }
             // Made shorter while it was sent.
             Err(Error::Disk(ErrorKind::UnexpectedEof)) => return self.raced(&step.path),
             Err(e) => return self.refused(&step.path, e),
@@ -1026,6 +1088,10 @@ impl Run<'_> {
 
 fn step(act: Act, path: &str, entry: Option<&Entry>) -> Step {
     Step { act, path: path.to_owned(), node: None, entry: entry.cloned() }
+}
+
+fn is_full(e: &Error) -> bool {
+    matches!(e, Error::Disk(ErrorKind::StorageFull | ErrorKind::QuotaExceeded))
 }
 
 /// All that would be removed on a side, folders too.

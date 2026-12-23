@@ -43,6 +43,8 @@ struct Data {
     /// A plain server: no numbers, and a folder's tag tells only of what is
     /// directly in it.
     plain: bool,
+    /// Refuses files larger than this: there is no more room.
+    quota: Option<usize>,
     /// Gives no tag for what is sent.
     no_tag: bool,
 }
@@ -195,6 +197,7 @@ fn one(stream: TcpStream, data: &mut Data) {
             _ => nothing(404),
         },
         "PUT" if !folder_there => nothing(409),
+        "PUT" if data.quota.is_some_and(|q| body.len() > q) => nothing(507),
         "PUT" => {
             data.put(&path, &body);
             if std::mem::take(&mut data.loses_answer) {
@@ -1244,4 +1247,128 @@ fn a_move_that_does_not_work() {
     a.sync();
     quiet(&data, &a);
     assert_eq!((a.read("b"), a.read("y")), ("quicker".into(), "first b".into()));
+}
+
+/// A large file does not fit on the server; small ones still do.
+#[test]
+fn a_server_that_is_nearly_full() {
+    let (data, a) = start(&["x"]);
+    a.sync();
+    data.lock().unwrap().quota = Some(1000);
+    a.write("a large", &"x".repeat(5000));
+    a.write("b larger", &"x".repeat(6000));
+    a.write("c/small", "x");
+    assert_eq!(a.sync_with(Answer::None), Err(Error::ServerFull));
+    let there = data.lock().unwrap().all();
+    assert!(there.contains_key("c/small") && !there.contains_key("a large"));
+    let log = std::mem::take(&mut data.lock().unwrap().log);
+    assert!(!log.contains(&"PUT b larger".to_owned()), "tried in vain");
+    let problems: Vec<String> = a.status().problems.into_iter().map(|p| format!("{} {}", p.file, p.code)).collect();
+    assert_eq!((problems, a.status().last_error.unwrap().code.as_str()), (vec!["a large server-full".to_owned(), "b larger server-full".into()], "server-full"));
+    data.lock().unwrap().quota = None;
+    a.sync();
+    quiet(&data, &a);
+}
+
+/// Only for `a_disk_that_is_nearly_full`: at work on a disk of 20 MB.
+#[test]
+fn child_on_a_small_disk() {
+    let Ok(base) = std::env::var("FILES_SMALL_DISK") else { return };
+    let a = Computer::at(PathBuf::from(base).join("a"), &std::env::var("FILES_ADDRESS").unwrap());
+    fs::create_dir_all(&a.base).unwrap();
+    let mb = |n: usize, with: char| with.to_string().repeat(n << 20);
+    // Versions pile up, then a file comes that needs their room.
+    for with in ['1', '2', '3'] {
+        a.write("changing", &mb(2, with));
+        a.sync();
+        a.sync();
+        a.write("signal", &format!("change {with}"));
+        a.sync();
+        a.sync();
+    }
+    println!("kept {:?}", removed_files(&a.state()).unwrap().len() + replaced_files(&a.state()).unwrap().len());
+    a.write("signal", "large");
+    let result = a.sync_with(Answer::None);
+    println!("{result:?}");
+    let result = a.sync_with(Answer::None);
+    println!("{result:?} {:?}", a.status());
+    // 17 MB came, for which old versions had to go; 30 MB can not, and a small one comes all the same.
+    assert!(a.file("17 MB").exists() && !a.file("30 MB").exists() && a.read("small") == "small");
+    assert_eq!(result, Err(Error::Disk(ErrorKind::StorageFull)));
+    let status = a.status();
+    assert_eq!((status.problems.len(), status.problems[0].file.as_str(), status.problems[0].code.as_str()), (1, "30 MB", "disk"));
+    assert!(status.copies_dropped.is_some() && a.hidden().is_empty());
+    // Sending goes on.
+    a.write("from here", "x");
+    a.sync_with(Answer::None).unwrap_err();
+    a.write("signal", "take it away");
+    let _ = a.sync_with(Answer::None);
+    assert_eq!((a.sync_with(Answer::None).unwrap().problems, a.status().problems, a.sync()), (vec![], vec![], Report::default()));
+    println!("child: well done");
+    std::mem::forget(a);
+}
+
+#[test]
+fn a_disk_that_is_nearly_full() {
+    let (data, a) = start(&["signal"]);
+    fs::create_dir_all(a.base.join("small")).unwrap();
+    // The server answers what the child writes into "signal".
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (over, watched) = (stop.clone(), data.clone());
+    let watcher = std::thread::spawn(move || {
+        let mut last = Vec::new();
+        while !over.load(Ordering::Relaxed) {
+            let mut data = watched.lock().unwrap();
+            if let Some(Thing::File(_, now)) = data.things.get("signal").cloned()
+                && now != last
+            {
+                match now.as_slice() {
+                    b"large" => {
+                        data.put("17 MB", &vec![b'x'; 17 << 20]);
+                        data.put("30 MB", &vec![b'x'; 30 << 20]);
+                        data.put("small", b"small");
+                    }
+                    b"take it away" => data.remove("30 MB"),
+                    _ if now.starts_with(b"change") => data.put("changing", &vec![b't'; 2 << 20]),
+                    _ => {}
+                }
+                last = now;
+            }
+            drop(data);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    let mut s = std::process::Command::new("unshare");
+    s.args(["-rm", "sh", "-c", "mount -t tmpfs -o size=20m tmpfs \"$0\" && exec \"$1\" --exact child_on_a_small_disk --nocapture"]);
+    s.arg(a.base.join("small")).arg(std::env::current_exe().unwrap());
+    s.env("FILES_SMALL_DISK", a.base.join("small")).env("FILES_ADDRESS", &a.remote);
+    let out = s.output();
+    stop.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    let out = out.unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // Some systems let nobody but root mount anything.
+    if said.contains("unshare") || said.contains("mount:") {
+        println!("not tried: {said}");
+        return;
+    }
+    assert!(said.contains("child: well done"), "{said}");
+    let data = data.lock().unwrap();
+    assert!(data.things.contains_key("from here"));
+    assert!(!data.log.contains(&"GET 30 MB".to_owned()), "asked for in vain");
+}
+
+/// A version the server was never seen to have is marked: when room is
+/// needed it does not go.
+#[test]
+fn a_version_only_this_computer_had() {
+    let (data, a) = start(&["x", "y"]);
+    a.sync();
+    a.write("x", "mine");
+    a.sync();
+    data.lock().unwrap().put("x", b"theirs");
+    data.lock().unwrap().put("y", b"theirs");
+    a.sync();
+    let marked: Vec<(String, bool)> = replaced_files(&a.state()).unwrap().into_iter().map(|r| (fs::read_to_string(&r.copy).unwrap(), r.copy.parent().unwrap().to_str().unwrap().ends_with("-mine"))).collect();
+    assert_eq!(marked.iter().filter(|m| m.1).map(|m| m.0.as_str()).collect::<Vec<_>>(), ["mine"], "{marked:?}");
 }

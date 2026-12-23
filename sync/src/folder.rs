@@ -107,7 +107,8 @@ pub struct Status {
     /// Items the last sync left out, a hundred at most.
     pub problems: Vec<StoredProblem>,
     /// When kept versions last went before their thirty days were over,
-    /// because there were too many: ten thousand files, or one gigabyte.
+    /// because there were too many or, in a folder of files, because their
+    /// room was needed.
     pub copies_dropped: Option<SystemTime>,
 }
 
@@ -375,7 +376,7 @@ pub fn conflicts(state: &Path) -> Result<Vec<Conflict>> {
 }
 
 /// What is kept in one group, with its path in the folder it is from.
-fn kept_in(group: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn kept_in(group: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
     let mut open = vec![(String::new(), group.to_owned())];
     while let Some((path, folder)) = open.pop() {

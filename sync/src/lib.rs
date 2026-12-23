@@ -16,6 +16,7 @@ mod http;
 mod login;
 mod moves;
 mod plan;
+mod room;
 mod shape;
 mod storage;
 mod tls;

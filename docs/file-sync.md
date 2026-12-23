@@ -12,7 +12,7 @@ The same as for calendars and contacts, and for the same reasons:
 
 - A change on one side goes to the other. A change wins over a removal.
 - Changed on both sides: both versions stay, and the person chooses.
-- Nothing is deleted for good at once. What a sync removes or replaces here stays for thirty days, or until its room is needed; then the oldest goes first, and never the only version the server was not seen to have.
+- Nothing is deleted for good at once. What a sync removes or replaces here stays for thirty days, or until its room is needed: a tenth of the disk at most, ten versions of a file, and less when the disk is nearly full. Then the oldest goes first, but never a conflict or a version written here that the server was not seen to have.
 - Many removals need an answer first. So does a folder that is not the one from the last time.
 - The server's version is replaced only if it is the one this computer knows (`If-Match`).
 - Links, pipes and devices are left alone, and nothing is ever written through a link.
@@ -48,6 +48,6 @@ Tried with Nextcloud 34:
   - [x] What programs call: conflicts, settling, putting back, stopping: the same functions as for calendars.
   - [x] Against real Nextcloud.
 - [x] 6. Renames and moves on both sides. (`moves.rs`. What is in doubt is removed and sent again.)
-- [ ] 7. Room: the limit for kept versions, a full disk, a full server.
+- [x] 7. Room: the limit for kept versions, a full disk, a full server. (`room.rs`, tried on a real disk of 20 MB.)
 - [ ] 8. Large files in pieces, which go on where they stopped.
 - [ ] 9. Tests at random against both real servers, then an independent review.
