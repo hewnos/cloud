@@ -29,7 +29,13 @@ The same as for calendars and contacts, and for the same reasons:
 
 ## What servers really do
 
-Tried with Nextcloud 34:
+A plain Apache 2.4:
+
+- It gives no tag for what was sent, so the file is read back once to know its version.
+- Within a second of a change its tags are weak (`W/`) and match nothing. Sending over such a file waits for the next sync.
+- Its folders say nothing of what changed deep inside, so all are listed each time.
+
+Nextcloud 34:
 
 - It checks `If-Match` for sending, moving and removing a file. For a folder it answers 412 whatever the tag is, right or wrong; the `If` header is no better.
 - A move keeps a file's tag and number. Removing goes to the trash.
@@ -51,4 +57,7 @@ Tried with Nextcloud 34:
 - [x] 6. Renames and moves on both sides. (`moves.rs`. What is in doubt is removed and sent again.)
 - [x] 7. Room: the limit for kept versions, a full disk, a full server. (`room.rs`, tried on a real disk of 20 MB.)
 - [x] 8. Large files in pieces, which go on where they stopped, in both directions.
-- [ ] 9. Tests at random against both real servers, then an independent review.
+- [ ] 9. The last checks.
+  - [x] Two computers at random against real Nextcloud and a plain WebDAV server (Apache).
+  - [ ] What the README says about files.
+  - [ ] An independent review.

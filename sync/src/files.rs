@@ -222,7 +222,7 @@ impl Place {
                     // A file system that cannot exchange: the old one moves
                     // out of the way first. If all stops between the two,
                     // `recover` puts it back.
-                    let aside = self.moving(&new, file)?;
+                    let aside = self.moving(known.known.first().unwrap_or(&new), file)?;
                     match move_out(target, &aside) {
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         other => other?,

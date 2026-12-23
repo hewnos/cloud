@@ -4,12 +4,19 @@
 //! `HEWN_SYNC_TESTBED=1 cargo test --test servers -- --test-threads=1`.
 //! Without the variable these tests do nothing.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use hewn_sync::*;
 
 const USER: &str = "anna";
 const PASSWORD: &str = "only-for-the-testbed";
 const NEXTCLOUD: &str = "http://127.0.0.1:18901";
 const RADICALE: &str = "http://127.0.0.1:18902";
+/// Apache: no numbers for files, folders whose tags say little, and none
+/// for what was just sent.
+const WEBDAV: &str = "http://127.0.0.1:18903/dav/";
 
 fn on() -> bool {
     std::env::var_os("HEWN_SYNC_TESTBED").is_some()
@@ -273,28 +280,28 @@ fn files_on_nextcloud() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Everything in a folder but the mark: files with their contents, folders
+/// without.
+fn walk(top: &Path, path: &str, all: &mut BTreeMap<String, Option<Vec<u8>>>) {
+    for entry in fs::read_dir(top.join(path)).unwrap().flatten() {
+        let inner = format!("{path}{}", entry.file_name().into_string().unwrap());
+        if inner == ".hewn-sync" {
+            continue;
+        }
+        if entry.file_type().unwrap().is_dir() {
+            walk(top, &format!("{inner}/"), all);
+            all.insert(inner, None);
+        } else {
+            all.insert(inner, Some(fs::read(entry.path()).unwrap()));
+        }
+    }
+}
+
 /// Two computers and a folder of files on a real Nextcloud.
 #[test]
 fn a_folder_of_files_on_nextcloud() {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::{Path, PathBuf};
     if !on() {
         return;
-    }
-    fn walk(top: &Path, path: &str, all: &mut BTreeMap<String, Option<Vec<u8>>>) {
-        for entry in fs::read_dir(top.join(path)).unwrap().flatten() {
-            let inner = format!("{path}{}", entry.file_name().into_string().unwrap());
-            if inner == ".hewn-sync" {
-                continue;
-            }
-            if entry.file_type().unwrap().is_dir() {
-                walk(top, &format!("{inner}/"), all);
-                all.insert(inner, None);
-            } else {
-                all.insert(inner, Some(fs::read(entry.path()).unwrap()));
-            }
-        }
     }
     let client = client(NEXTCLOUD);
     let home = client.files().unwrap();
@@ -389,4 +396,148 @@ fn a_folder_of_files_on_nextcloud() {
     }
     assert!(client.folder(&remote).unwrap().entries.len() > 4);
     fs::remove_dir_all(&base).unwrap();
+}
+
+/// Two computers change files at random. In the end both and the server have
+/// the same, and no text that nobody removed is lost.
+fn files_at_random(server: &str, seeds: std::ops::Range<u64>, steps: usize) {
+    const NAMES: [&str; 5] = ["p", "q q.txt", "Träume #1", "p%20", "-r.."];
+    // Pieces of the smallest size Nextcloud takes.
+    let client = Client::new(server, USER, &Secret::new(PASSWORD), Options { piece: 5 << 20, ..options() }).unwrap();
+    let home = client.files().unwrap();
+    for seed in seeds {
+        let mut x: u64 = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let name = format!("random-{}-{seed}", std::process::id());
+        client.make_folder(&home, &name).unwrap();
+        let remote = format!("{home}{name}/");
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(&name);
+        let _ = fs::remove_dir_all(&base);
+        let folder = |c: usize| base.join(["a", "b"][c]).join("folder");
+        let state = |c: usize| base.join(["a", "b"][c]).join("state");
+        let sync = |c: usize| {
+            let mut answer = Answer::None;
+            loop {
+                match sync_files(&client, &remote, &folder(c), &state(c), answer) {
+                    Err(Error::ManyRemovals { side, .. }) => answer = Answer::Remove { side },
+                    other => return other,
+                }
+            }
+        };
+        let all = |c: usize| {
+            let mut all = BTreeMap::new();
+            walk(&folder(c), "", &mut all);
+            all
+        };
+        let texts = |c: usize| -> Vec<Vec<u8>> {
+            let mut kept = BTreeMap::new();
+            for what in ["conflicts", "removed", "replaced"] {
+                let top = base.join(["a", "b"][c]).join(format!("state.{what}"));
+                if top.exists() {
+                    let mut some = BTreeMap::new();
+                    walk(&top, "", &mut some);
+                    kept.extend(some.into_iter().map(|(path, contents)| (format!("{what} {path}"), contents)));
+                }
+            }
+            kept.into_values().chain(all(c).into_values()).flatten().collect()
+        };
+        sync(0).unwrap();
+        sync(1).unwrap();
+        let mut live: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut log = Vec::new();
+        for step in 0..steps {
+            let c = next(2);
+            let folders: Vec<String> = std::iter::once(String::new()).chain(all(c).into_iter().filter(|(_, t)| t.is_none()).map(|(p, _)| format!("{p}/"))).collect();
+            let path = format!("{}{}", folders[next(folders.len())], NAMES[next(NAMES.len())]);
+            let at = folder(c).join(&path);
+            let what = next(12);
+            log.push(format!("{step}: {} {what} {path}", ["a", "b"][c]));
+            // The person removes it, or writes over it.
+            let clear = |live: &mut BTreeSet<Vec<u8>>| {
+                let inner = format!("{path}/");
+                for (_, t) in all(c).into_iter().filter(|(p, _)| *p == path || p.starts_with(&inner)) {
+                    t.map(|t| live.remove(&t));
+                }
+                let _ = fs::remove_file(&at);
+                let _ = fs::remove_dir_all(&at);
+            };
+            match what {
+                0..=3 => {
+                    clear(&mut live);
+                    let mut text = format!("{seed} {step} ").into_bytes();
+                    if next(8) == 0 {
+                        text = text.repeat(6_000_000 / text.len());
+                    }
+                    fs::write(&at, &text).unwrap();
+                    live.insert(text);
+                }
+                4 => {
+                    clear(&mut live);
+                    fs::create_dir(&at).unwrap();
+                }
+                5 => clear(&mut live),
+                6 | 7 => {
+                    let to = folder(c).join(NAMES[next(NAMES.len())]);
+                    if !to.exists() {
+                        let _ = fs::rename(&at, to);
+                    }
+                }
+                _ => {
+                    // Both at once, now and then.
+                    if next(3) == 0 {
+                        let (one, other) = std::thread::scope(|s| {
+                            let one = s.spawn(|| sync(0));
+                            (sync(1), one.join().unwrap())
+                        });
+                        log.push(format!("   both {other:?}\n        {one:?}"));
+                    } else {
+                        log.push(format!("   {:?}", sync(c)));
+                    }
+                }
+            }
+        }
+        // Apache compares no versions within a second of a change.
+        for c in [0, 1, 0, 1, 0, 1] {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            log.push(format!("end {:?}", sync(c)));
+        }
+        let there: BTreeSet<Vec<u8>> = texts(0).into_iter().chain(texts(1)).collect();
+        let lost: Vec<String> = live.iter().filter(|t| !there.contains(*t)).map(|t| String::from_utf8_lossy(&t[..t.len().min(12)]).into_owned()).collect();
+        let short = |c: usize| all(c).into_iter().map(|(p, t)| format!("{p}={}", t.map_or("folder".into(), |t| format!("{}…{}", String::from_utf8_lossy(&t[..t.len().min(8)]), t.len())))).collect::<Vec<_>>();
+        assert!(lost.is_empty(), "{server} seed {seed}: lost {lost:?}\n{}", log.join("\n"));
+        assert_eq!(short(0), short(1), "{server} seed {seed}\n{}", log.join("\n"));
+        assert_eq!((sync(0), sync(1)), (Ok(Report::default()), Ok(Report::default())), "{server} seed {seed}\n{}", log.join("\n"));
+        // A third one that starts now gets just this from the server.
+        let third = base.join("c");
+        sync_files(&client, &remote, &third.join("folder"), &third.join("state"), Answer::None).unwrap();
+        let mut now = BTreeMap::new();
+        walk(&third.join("folder"), "", &mut now);
+        assert!(now == all(0), "{server} seed {seed}: the server has something else");
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+fn number(what: &str, or: u64) -> u64 {
+    std::env::var(what).map_or(or, |s| s.parse().unwrap())
+}
+
+#[test]
+fn files_at_random_on_nextcloud() {
+    if on() {
+        let first = number("HEWN_SYNC_FIRST_SEED", 1);
+        files_at_random(NEXTCLOUD, first..first + number("HEWN_SYNC_SEEDS", 2), 40);
+    }
+}
+
+#[test]
+fn files_at_random_on_a_plain_server() {
+    if on() {
+        let first = number("HEWN_SYNC_FIRST_SEED", 1);
+        files_at_random(WEBDAV, first..first + number("HEWN_SYNC_SEEDS", 2), 60);
+    }
 }

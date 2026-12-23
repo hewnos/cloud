@@ -1,6 +1,6 @@
 # Test servers
 
-Nextcloud and Radicale in containers, with one made-up account, for testing sync. They listen on 127.0.0.1 only. The passwords in this folder protect nothing: do not use this setup for real data.
+Nextcloud, Radicale and a plain WebDAV server (Apache) in containers, with one made-up account, for testing sync. They listen on 127.0.0.1 only. The passwords in this folder protect nothing: do not use this setup for real data.
 
     ./up.sh      start, and make the account "anna"
     ./down.sh    stop and remove everything

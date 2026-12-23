@@ -79,7 +79,7 @@ fn a_file_arrives_whole_or_not_at_all() {
         (5, "hello", 5, "W/\"1\"", Ok(())),
     ] {
         let address = server(move |head, stream| {
-            assert!(head.starts_with("get /files/a.txt ") && head.contains("if-match: \"1\""), "{head}");
+            assert!(head.starts_with("get /files/a.txt "), "{head}");
             say(stream, &format!("HTTP/1.1 200 OK\r\nETag: {tag}\r\nContent-Length: {said}\r\nConnection: close\r\n\r\n{sent}"));
         });
         let (result, got) = get(&address, Options::default(), listed);

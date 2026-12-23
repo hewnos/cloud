@@ -20,7 +20,43 @@ services:
       - { source: radicale-config, target: /config/config }
       - { source: radicale-users, target: /config/users }
     volumes: ["radicale:/data"]
+  # A plain WebDAV server: no numbers for files, and folders that do not tell
+  # what changed deep inside them.
+  webdav:
+    image: httpd:2.4
+    ports: ["127.0.0.1:18903:80"]
+    command: ["sh", "-c", "mkdir -p /data/files /data/lock && chown -R www-data /data && htpasswd -bc /data/users anna only-for-the-testbed && exec httpd-foreground"]
+    configs:
+      - { source: webdav-config, target: /usr/local/apache2/conf/httpd.conf }
+    volumes: ["webdav:/data"]
 configs:
+  webdav-config:
+    content: |
+      Listen 80
+      ServerName localhost
+      User www-data
+      Group www-data
+      LoadModule mpm_prefork_module modules/mod_mpm_prefork.so
+      LoadModule unixd_module modules/mod_unixd.so
+      LoadModule authn_core_module modules/mod_authn_core.so
+      LoadModule authn_file_module modules/mod_authn_file.so
+      LoadModule authz_core_module modules/mod_authz_core.so
+      LoadModule authz_user_module modules/mod_authz_user.so
+      LoadModule auth_basic_module modules/mod_auth_basic.so
+      LoadModule alias_module modules/mod_alias.so
+      LoadModule dav_module modules/mod_dav.so
+      LoadModule dav_fs_module modules/mod_dav_fs.so
+      ErrorLog /proc/self/fd/2
+      DavLockDBType sdbm
+      DavLockDB /data/lock/db
+      Alias /dav /data/files
+      <Directory /data/files>
+        Dav On
+        AuthType Basic
+        AuthName files
+        AuthUserFile /data/users
+        Require valid-user
+      </Directory>
   radicale-config:
     content: |
       [server]
@@ -35,5 +71,6 @@ configs:
     content: |
       anna:only-for-the-testbed
 volumes:
+  webdav:
   nextcloud:
   radicale:

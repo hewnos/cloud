@@ -23,6 +23,13 @@ until occ status 2>/dev/null | grep -q "installed: true"; do
 done
 wait_for http://127.0.0.1:18901/status.php
 wait_for http://127.0.0.1:18902/.web/
+# It answers when it asks for the password.
+n=0
+until curl -s -o /dev/null http://127.0.0.1:18903/dav/; do
+    n=$((n + 1))
+    if [ "$n" -gt 60 ]; then echo "the WebDAV server did not answer" >&2; exit 1; fi
+    sleep 1
+done
 
 if ! occ user:info anna >/dev/null 2>&1; then
     docker compose exec -T -u www-data -e OC_PASS=only-for-the-testbed nextcloud \
@@ -33,4 +40,5 @@ occ config:system:set auth.bruteforce.protection.enabled --value=false --type=bo
 occ config:system:set ratelimit.protection.enabled --value=false --type=boolean >/dev/null
 
 echo "Nextcloud  http://127.0.0.1:18901   anna / only-for-the-testbed"
+echo "WebDAV     http://127.0.0.1:18903/dav/   anna / only-for-the-testbed"
 echo "Radicale   http://127.0.0.1:18902   anna / only-for-the-testbed"

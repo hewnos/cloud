@@ -68,7 +68,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), parts: 0, unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
@@ -86,8 +86,9 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
     }
     let problems: Vec<Value> = run.report.problems.iter().take(100).map(|p| json!([p.file, p.reason.code()])).collect();
     run.tree.set_note("problems", problems.into());
-    // After any trouble the next run looks for files between two places.
-    if result.is_ok() && run.undone.is_empty() {
+    // After any trouble, also in an earlier round, the next run looks for
+    // files between two places.
+    if result.is_ok() && !run.trouble {
         run.drop_partial();
         run.tree.set_note("busy", Value::Null);
     }
@@ -207,6 +208,8 @@ struct Run<'a> {
     tags: HashMap<String, Option<String>>,
     /// Folders in which something is left to do, with all around them.
     undone: HashSet<String>,
+    /// Something went wrong in one of the rounds.
+    trouble: bool,
     /// What changed while the run was at work.
     raced: Vec<String>,
     /// The server is full for files of this size and larger. Smaller ones
@@ -579,7 +582,9 @@ impl Run<'_> {
         if self.room(from).is_err() || self.room(to).is_err() {
             return Ok(false);
         }
-        Ok(self.rooms[from].place.rename(old, &self.rooms[to].place, new).is_ok())
+        let moved = self.rooms[from].place.rename(old, &self.rooms[to].place, new).is_ok();
+        self.trouble |= !moved;
+        Ok(moved)
     }
 
     fn move_there(&mut self, step: &Move) -> Result<bool> {
@@ -700,6 +705,7 @@ impl Run<'_> {
     }
 
     fn leave(&mut self, path: &str) {
+        self.trouble = true;
         let mut at = path;
         while !at.is_empty() {
             self.undone.insert(at.to_owned());

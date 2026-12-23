@@ -160,8 +160,12 @@ impl Client {
     /// get all of it then.
     pub(crate) fn get_rest(&self, folder: &str, entry: &Entry, from: u64, to: &mut dyn Write) -> Result<()> {
         let EntryType::File { size } = entry.entry_type else { return Err(Error::BadAnswer("not a file")) };
-        let mut headers: Vec<_> = entry.etag.iter().map(|e| ("If-Match", e.clone())).collect();
+        // The version is compared with the answer's. To ask for it as well is
+        // too much for Apache, which knows no version within a second of a
+        // change. Only the rest of a file must be of the same one.
+        let mut headers = Vec::new();
         if from > 0 {
+            headers.extend(entry.etag.iter().map(|e| ("If-Match", e.clone())));
             headers.push(("Range", format!("bytes={from}-")));
         }
         let answer = self.http.get_file(&self.inside(folder, &entry.name)?, &Call { method: "GET", headers, body: Vec::new() }, from, size, to)?;
