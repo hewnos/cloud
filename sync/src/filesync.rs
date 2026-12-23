@@ -69,7 +69,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, halves: HashSet::new(), rules: Rules::default(), looked: Here::new(), unsent: HashMap::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, rules: Rules::default(), looked: Here::new(), unsent: HashMap::new(), forbidden: HashSet::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
@@ -194,14 +194,14 @@ struct Run<'a> {
     /// run, and a number.
     run: String,
     parts: usize,
-    /// Half files this run left for the next one.
-    halves: HashSet<String>,
     /// What the disk does with names.
     rules: Rules,
     /// The folder as this round found it.
     looked: Here,
     /// Contents of new files that did not get to the server in this round.
     unsent: HashMap<Hash, usize>,
+    /// Contents at paths where the server allows nothing to be done.
+    forbidden: HashSet<Hash>,
     unsaved: usize,
     report: Report,
     /// The tags of the folders listed in this round.
@@ -651,6 +651,7 @@ impl Run<'_> {
 
     fn carry_out(&mut self, plan: &Plan) -> Result<()> {
         self.unsent.clear();
+        self.forbidden.clear();
         for step in plan.steps.iter().filter(|step| step.act == Act::SendNew) {
             if let Some(Found::File { hash, .. }) = self.looked.get(&step.path) {
                 *self.unsent.entry(*hash).or_default() += 1;
@@ -658,6 +659,11 @@ impl Run<'_> {
         }
         for step in &plan.steps {
             self.client.options().cancel.check()?;
+            // The folder around it could not be made there, which was said.
+            if matches!(step.act, Act::SendNew | Act::MakeThere) && self.number(split(&step.path).0).is_none() {
+                self.leave(&step.path);
+                continue;
+            }
             match step.act {
                 Act::Learn => self.know_folder(step),
                 Act::Seen => self.seen(step),
@@ -792,6 +798,12 @@ impl Run<'_> {
 
     /// What to do after the server said no.
     fn refused(&mut self, path: &str, e: Error) -> Result<()> {
+        if e == Error::Forbidden {
+            let inner = format!("{path}/");
+            let below = self.looked.range(inner.clone()..).take_while(|(p, _)| p.starts_with(&inner)).map(|(_, found)| found);
+            let hashes = self.looked.get(path).into_iter().chain(below).filter_map(|found| if let Found::File { hash, .. } = found { Some(*hash) } else { None });
+            self.forbidden.extend(hashes);
+        }
         match e {
             Error::ChangedOnServer | Error::NotFound => self.race(path),
             Error::ServerFull => {
@@ -1011,21 +1023,20 @@ impl Run<'_> {
         let mut all = self.tree.note("partial").as_array().cloned().unwrap_or_default();
         all.push(json!({ "file": path, "etag": entry.etag, "part": part, "length": size }));
         self.tree.set_note("partial", all.into());
-        self.halves.insert(part.to_owned());
         true
     }
 
-    /// Nobody waits for the halves of earlier runs any more.
+    /// Nobody waits for these halves any more. They are of earlier runs: one
+    /// that leaves a half ends there.
     fn drop_partial(&mut self) {
-        let (keep, go): (Vec<Value>, Vec<Value>) = self.tree.note("partial").as_array().cloned().into_iter().flatten().partition(|p| p["part"].as_str().is_some_and(|part| self.halves.contains(part)));
-        for its in go {
+        for its in self.tree.note("partial").as_array().cloned().into_iter().flatten() {
             if let (Some(path), Some(part)) = (its["file"].as_str(), its["part"].as_str())
                 && let Ok(room) = self.room(split(path).0)
             {
                 let _ = fs::remove_file(room.place.folder.join(part));
             }
         }
-        self.tree.set_note("partial", if keep.is_empty() { Value::Null } else { keep.into() });
+        self.tree.set_note("partial", Value::Null);
     }
 
     /// Puts all files that came into their places.
@@ -1270,6 +1281,11 @@ impl Run<'_> {
             // It has another name here now, and the server did not take that
             // one. What it has is the only copy there.
             Some(What::File { hash, .. }) if self.unsent.get(&hash).is_some_and(|n| *n > 0) => {
+                if self.forbidden.contains(&hash) {
+                    // Where nothing may be changed, it comes back.
+                    self.add_numbers("restore", &[number]);
+                    return self.raced(&step.path);
+                }
                 self.leave(&step.path);
                 return Ok(());
             }
@@ -1606,4 +1622,21 @@ fn files_left(top: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A body without end stops before the disk is full.
+    #[test]
+    fn no_more_than_there_is_room_for() {
+        let path = std::env::temp_dir().join(format!("hewn-sync-counted-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let mut to = Counted { file: &file, sha: Sha256::new(), size: 0, room: 5 };
+        to.write_all(b"123").unwrap();
+        assert_eq!(to.write_all(b"456").unwrap_err().kind(), ErrorKind::StorageFull);
+        assert_eq!((to.size, file.metadata().unwrap().len()), (3, 3));
+        fs::remove_file(path).unwrap();
+    }
 }

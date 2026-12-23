@@ -58,6 +58,10 @@ struct Data {
     quota: Option<usize>,
     /// Gives no tag for what is sent.
     no_tag: bool,
+    /// Lets nothing be changed.
+    read_only: bool,
+    /// Lists something whose name nobody can use.
+    odd: bool,
     /// Cannot look at this one just now: only a status in lists.
     broken: Option<String>,
     /// As Nextcloud, writes letters with accents as one sign.
@@ -203,6 +207,7 @@ fn one(stream: TcpStream, data: &mut Data) {
     let nothing = |status: u16| (status, String::new(), Vec::new());
     let (status, headers, answer) = match method {
         _ if data.refuses.as_ref().is_some_and(|(at, _)| request.starts_with(at.as_str())) => nothing(data.refuses.as_ref().unwrap().1),
+        "PUT" | "MOVE" | "DELETE" | "MKCOL" if data.read_only && folder_there => nothing(403),
         "PROPFIND" => match data.things.get(&path) {
             Some(Thing::Folder(_)) => {
                 let entry = |p: &str, thing: &Thing| match thing {
@@ -212,6 +217,7 @@ fn one(stream: TcpStream, data: &mut Data) {
                 };
                 let number = |p: &str| if data.plain { String::new() } else { format!("<o:fileid xmlns:o=\"http://owncloud.org/ns\">{}</o:fileid>", data.ids[p]) };
                 let inside: String = data.things.iter().filter(|(p, _)| **p == path || !p.is_empty() && split(p).0 == path).map(|(p, t)| entry(p, t).replace("</d:prop>", &format!("{}</d:prop>", number(p)))).collect();
+                let inside = if data.odd { inside + "<d:response><d:href>/files/a%FF</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>" } else { inside };
                 (207, String::new(), format!(r#"<d:multistatus xmlns:d="DAV:">{}</d:multistatus>"#, inside.replace("/files//", "/files/").replace("/files/", top)).into_bytes())
             }
             _ => nothing(404),
@@ -1887,7 +1893,8 @@ fn a_new_file_before_the_resumed_one() {
     data.lock().unwrap().cuts = Some((2500, 1));
     println!("first: {:?}", a.sync_with(Answer::None));
     data.lock().unwrap().put("a", large(5000, 9000).as_bytes());
-    println!("second: {:?}", a.sync_with(Answer::None));
+    let second = a.sync();
+    assert_eq!((second.received.len(), second.problems), (2, vec![]));
     println!("third: {:?}", a.sync_with(Answer::None));
     let there = data.lock().unwrap().all();
     assert_eq!(a.read("a"), large(5000, 9000), "a is wrong here");
@@ -2300,6 +2307,112 @@ fn written_through_a_mapping() {
     assert_eq!(a.read("db").as_bytes()[0] as char, there[0] as char, "a change that is never seen");
 }
 
+/// A folder that may only be read: what was removed or renamed comes back,
+/// also several files with the same contents.
+#[test]
+fn where_nothing_may_be_changed() {
+    let names = ["b", "c", "f/g", "f/h", "k1", "k2", "k3", "k4", "k5", "k6"];
+    let (data, a) = start(&names);
+    names.iter().for_each(|n| data.lock().unwrap().put(n, if n.starts_with("f/") { b"other" } else { b"Ben's" }));
+    a.sync();
+    a.sync();
+    data.lock().unwrap().read_only = true;
+    fs::remove_file(a.file("b")).unwrap();
+    fs::rename(a.file("c"), a.file("moved")).unwrap();
+    fs::rename(a.file("f"), a.file("folder")).unwrap();
+    (0..3).for_each(|_| drop(a.sync()));
+    assert!(names.iter().all(|n| a.file(n).exists()), "{:?}", a.all().keys());
+    let report = a.sync();
+    assert_eq!(report.problems.iter().map(|p| (p.file.as_str(), &p.reason)).collect::<Vec<_>>(), ["folder", "moved"].map(|p| (p, &ProblemReason::Server(Error::Forbidden))));
+    assert_eq!((report.received, data.lock().unwrap().all().len()), (vec![], 11));
+}
+
+/// A name in the list that nobody can use is said and changes nothing.
+#[test]
+fn an_odd_name_in_the_list() {
+    let (data, a) = start(&["a"]);
+    a.sync();
+    data.lock().unwrap().odd = true;
+    let report = a.sync();
+    assert_eq!(report, Report { problems: vec![Problem { file: String::new(), reason: ProblemReason::UnusableName }], ..Report::default() });
+}
+
+/// Renamed here to a name the server can say nothing about just now.
+#[test]
+fn renamed_to_what_cannot_be_looked_at() {
+    let (data, a) = start(&["a", "k1", "k2", "k3", "k4"]);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().put("b", b"another");
+    data.lock().unwrap().broken = Some("b".into());
+    fs::rename(a.file("a"), a.file("b")).unwrap();
+    data.lock().unwrap().log.clear();
+    a.sync();
+    assert!(!data.lock().unwrap().log.iter().any(|l| l.starts_with("MOVE") || l.starts_with("PUT")), "{:?}", data.lock().unwrap().log);
+    data.lock().unwrap().broken = None;
+    (0..3).for_each(|_| drop(a.agree()));
+    quiet(&data, &a);
+    let all: Vec<String> = a.all().into_values().chain(a.kept("conflicts").into_values().map(|t| Some(t.into_bytes()))).flatten().map(|t| String::from_utf8(t).unwrap()).collect();
+    assert!(["first a", "another"].iter().all(|t| all.iter().any(|a| a == t)), "{all:?}");
+}
+
+/// When all folders answer "busy", the server itself is.
+#[test]
+fn a_server_that_is_busy_everywhere() {
+    let names: Vec<String> = (0..30).map(|i| format!("m{i}/x")).collect();
+    let (data, a) = start(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    a.sync();
+    a.sync();
+    names.iter().for_each(|n| data.lock().unwrap().touch(n));
+    data.lock().unwrap().refuses = Some(("PROPFIND m".into(), 503));
+    data.lock().unwrap().log.clear();
+    assert!(matches!(a.sync_with(Answer::None), Err(Error::Busy { .. })));
+    assert!(data.lock().unwrap().log.len() < 15);
+    data.lock().unwrap().refuses = None;
+    a.sync();
+    quiet(&data, &a);
+}
+
+/// A half file is exchanged for something else before it gets its place.
+#[test]
+fn another_file_under_the_name_of_a_half() {
+    let (data, a) = start(&["k"]);
+    a.sync();
+    data.lock().unwrap().put("a", b"right");
+    data.lock().unwrap().put("b", b"b");
+    let folder = a.folder();
+    data.lock().unwrap().hook = Some(("GET b".into(), Box::new(move |_| {
+        let half = fs::read_dir(&folder).unwrap().flatten().find(|e| e.file_name().to_string_lossy().ends_with(".part") && fs::read(e.path()).unwrap() == b"right").unwrap().path();
+        fs::remove_file(&half).unwrap();
+        fs::write(&half, "wrong").unwrap();
+    })));
+    a.sync();
+    assert_eq!((a.read("a").as_str(), a.read("b").as_str()), ("right", "b"));
+    a.sync();
+    quiet(&data, &a);
+}
+
+/// A folder that is open from one move gets another name by the next, and a
+/// new one comes under the old name.
+#[test]
+fn an_open_folder_that_moves() {
+    let (data, a) = start(&["x/a", "x/b", "y/c", "k1", "k2", "k3", "k4"]);
+    a.sync();
+    a.sync();
+    {
+        let mut d = data.lock().unwrap();
+        d.shift("y", "w");
+        d.shift("x", "y");
+        d.shift("y/a", "z");
+        d.folder("x");
+        d.put("x/n", b"new");
+    }
+    let report = a.sync();
+    assert_eq!((report.moved.len(), a.read("x/n").as_str(), a.file("y/n").exists()), (3, "new", false));
+    a.sync();
+    quiet(&data, &a);
+}
+
 /// `cargo test --features pretend-fat --test files on_fat`: names lead to the
 /// entry that differs only in large and small letters.
 #[cfg(feature = "pretend-fat")]
@@ -2355,6 +2468,21 @@ mod on_fat {
             quiet(&data, &a);
             assert!(data.lock().unwrap().all().contains_key("README.txt") && a.all().contains_key("x/1"));
         }
+    }
+
+    /// The same where the server cannot rename: it is sent anew, and the old
+    /// name goes there.
+    #[test]
+    fn only_the_case_changed_and_no_moves() {
+        let (data, a) = start(&["readme.txt", "k1", "k2", "k3", "k4", "k5"]);
+        a.sync();
+        a.sync();
+        data.lock().unwrap().refuses = Some(("MOVE".into(), 403));
+        fs::rename(a.file("readme.txt"), a.file("Readme.txt")).unwrap();
+        (0..2).for_each(|_| drop(a.agree()));
+        let names: Vec<String> = data.lock().unwrap().all().into_keys().filter(|n| n.contains("eadme")).collect();
+        assert_eq!((names, a.read("Readme.txt").as_str()), (vec!["Readme.txt".to_owned()], "first readme.txt"));
+        quiet(&data, &a);
     }
 
     /// The first sync, with the same names here in other letters.
