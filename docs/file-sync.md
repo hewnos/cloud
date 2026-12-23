@@ -44,7 +44,7 @@ Tried with Nextcloud 34:
 - [x] 4. Deciding: one function without disk or network from (known, here, there) to what is to be done, tested with every combination. (`plan.rs`: 6,750 combinations and random trees.)
 - [ ] 5. Doing it, with every stop and every disk fault tested, as for calendars.
   - [x] The engine (`filesync.rs`), with tests at random for two computers.
-  - [ ] Every stop and every disk fault (tests written; run them, then tick).
+  - [x] Every stop (365) and every disk fault (221).
   - [ ] What programs call: conflicts, settling, putting back, stopping, for files in folders.
   - [ ] Against real Nextcloud.
 - [ ] 6. Renames and moves on both sides.

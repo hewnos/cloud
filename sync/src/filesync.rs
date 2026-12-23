@@ -649,9 +649,11 @@ impl Run<'_> {
             let _ = fs::remove_file(&path);
             // A file keeps its permissions over versions.
             let mode = room.place.folder.join(name).symlink_metadata().ok().filter(fs::Metadata::is_file).map(|m| m.mode() & 0o777);
-            let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+            // Never more open than the old one, not even for a moment. The
+            // rest is as the disk allows: some have no permissions at all.
+            let file = OpenOptions::new().write(true).create_new(true).mode(mode.unwrap_or(0o666)).open(&path)?;
             if let Some(mode) = mode {
-                file.set_permissions(Permissions::from_mode(mode))?;
+                let _ = file.set_permissions(Permissions::from_mode(mode));
             }
             Ok((path, file))
         });
