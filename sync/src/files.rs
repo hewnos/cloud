@@ -603,20 +603,25 @@ fn look(path: &Path, max: usize) -> io::Result<Look> {
     }
 }
 
+/// `rename_new` for disks that cannot do it in one step.
+fn link_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::StorageFull) => Err(e),
+        Err(_) => match to.symlink_metadata() {
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
+            Err(e) => Err(e),
+        },
+    }
+}
+
 /// Renames only if nothing has the new name.
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         // A second name is never made over a file either. Without those too
         // there is only looking first.
-        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => match fs::hard_link(from, to) {
-            Ok(()) => fs::remove_file(from),
-            Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::StorageFull) => Err(e),
-            Err(_) => match to.symlink_metadata() {
-                Ok(_) => Err(ErrorKind::AlreadyExists.into()),
-                Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
-                Err(e) => Err(e),
-            },
-        },
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => link_new(from, to),
         other => Ok(other?),
     }
 }
@@ -764,6 +769,24 @@ mod tests {
         private_folder(&place.folder.join(".hewn-sync.2.part")).unwrap();
         assert!(place.write_all(&[b"one", b"two", b"three"]).is_err());
         assert_eq!(left().len(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_new_name_is_never_made_over_a_file() {
+        let base = std::env::temp_dir().join(format!("hewn-sync-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        for way in [rename_new, link_new] {
+            fs::write(&a, "a").unwrap();
+            fs::write(&b, "b").unwrap();
+            assert_eq!(way(&a, &b).unwrap_err().kind(), ErrorKind::AlreadyExists);
+            assert_eq!((fs::read(&a).unwrap(), fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()));
+            fs::remove_file(&b).unwrap();
+            way(&a, &b).unwrap();
+            assert!(!a.exists() && fs::read(&b).unwrap() == b"a");
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
