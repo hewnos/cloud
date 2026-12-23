@@ -16,6 +16,8 @@ mod login;
 mod shape;
 mod storage;
 mod tls;
+#[allow(dead_code)] // Used from the next step of file sync on.
+mod tree;
 mod xml;
 
 pub use dav::{Changes, Client, Collection, CollectionType, Item, Listed};
