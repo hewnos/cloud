@@ -88,6 +88,6 @@ About the folder, for people and for programs that work in it:
 
 ## Tests
 
-`cargo test` needs nothing else. `HEWN_SYNC_SEEDS=400` makes the random test longer. `cargo test --test folder -- --ignored --test-threads=1` stops a sync at every step and lets every call to the disk fail once; it needs `strace` and takes a while. For the tests against real servers, see `../testbed/`.
+`cargo test` needs nothing else. `HEWN_SYNC_SEEDS=400` makes the random test longer. `cargo test --test folder -- --ignored --test-threads=1 r3_` stops a sync at every step and lets every call to the disk fail once; it needs `strace` and takes a while. For the tests against real servers, see `../testbed/`.
 
 What no test can show: servers that ignore `If-Match`, and real power cuts.

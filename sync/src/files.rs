@@ -13,19 +13,22 @@
 //! the state has too. A place where a drive is not connected has another
 //! mark or none.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
+use rustix::fs::{Advice, CWD, OFlags, RenameFlags, fadvise, renameat_with};
 use sha2::{Digest, Sha256};
 
 pub(crate) type Hash = [u8; 32];
 
-/// A file half written.
+/// A file half written, or not yet in use: `.hewn-sync.part`, and
+/// `.hewn-sync.N.part` for several at once. What is in one came from
+/// elsewhere and is still there, so `recover` deletes it.
 const PART: &str = ".hewn-sync.part";
 /// `.hewn-sync-HASH-FILE-N.tmp`: a file on its way in or out. HASH is that
 /// of the contents expected there, FILE stands for the name it belongs to
@@ -79,8 +82,16 @@ pub(crate) enum Taken {
 }
 
 pub(crate) enum Fill<'a> {
+    /// From `write_all`.
+    Ready(Ready),
     Bytes(&'a [u8]),
     File(&'a Path),
+}
+
+/// Contents that are safely on the disk but not in their place yet.
+pub(crate) struct Ready {
+    path: PathBuf,
+    hash: Hash,
 }
 
 /// A folder of items, and the folders for copies from conflicts, for what
@@ -93,6 +104,8 @@ pub(crate) struct Place {
     pub max: usize,
     /// Changed since the last `settle_down`.
     changed: Cell<bool>,
+    /// Folders beside the state that got files since then.
+    filled: RefCell<BTreeSet<PathBuf>>,
     /// Whether to try exchanging two files; tests turn it off.
     exchange: bool,
     /// Whether to try renaming into another folder; tests turn it off.
@@ -101,7 +114,7 @@ pub(crate) struct Place {
 
 impl Place {
     pub fn new(folder: &Path, state: &Path, max: usize) -> Self {
-        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, changed: Cell::new(false), exchange: true, rename_out: true }
+        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, changed: Cell::new(false), filled: RefCell::default(), exchange: true, rename_out: true }
     }
 
     pub fn look(&self, file: &str) -> io::Result<Look> {
@@ -264,7 +277,7 @@ impl Place {
         let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         for name in &names {
             let path = self.folder.join(name);
-            if name == PART {
+            if name == PART || name.starts_with(".hewn-sync.") && name.ends_with(".part") {
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -311,6 +324,13 @@ impl Place {
     /// Call it before the state is saved: a state that knows files the disk
     /// lost would read as "removed here".
     pub fn settle_down(&self) -> io::Result<()> {
+        // First where files went, then where they came from.
+        for folder in std::mem::take(&mut *self.filled.borrow_mut()) {
+            match sync_folder_entry(&folder) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         if self.changed.replace(false) { sync_folder_entry(&self.folder) } else { Ok(()) }
     }
 
@@ -328,16 +348,53 @@ impl Place {
     }
 
     fn prepare(&self, fill: Fill<'_>, file: &str) -> io::Result<(PathBuf, Hash)> {
-        let part = self.folder.join(PART);
-        let hash = write_new(&part, fill)?;
+        let (part, hash) = match fill {
+            Fill::Ready(ready) => (ready.path, ready.hash),
+            fill => {
+                let part = self.folder.join(PART);
+                let hash = write_new(&part, fill)?;
+                (part, hash)
+            }
+        };
         let moving = self.moving(&hash, file)?;
         rename_new(&part, &moving)?;
         Ok((moving, hash))
     }
 
+    /// Writes many contents at once for `put`, each as safe as one written
+    /// by itself: the disk is told about all of them before the first is
+    /// waited for, which takes a fraction of the time. Either all are there
+    /// afterward or none.
+    pub fn write_all(&self, all: &[&[u8]]) -> io::Result<Vec<Ready>> {
+        let path = |n: usize| self.folder.join(format!(".hewn-sync.{n}.part"));
+        let write = || {
+            let mut open = Vec::with_capacity(all.len());
+            for (n, bytes) in all.iter().enumerate() {
+                let (file, hash) = write_open(&path(n), Fill::Bytes(bytes))?;
+                // Starts the writing and does not wait. Only a hint.
+                let _ = fadvise(&file, 0, None, Advice::DontNeed);
+                open.push((file, Ready { path: path(n), hash }));
+            }
+            open.into_iter().map(|(file, ready)| file.sync_all().map(|()| ready)).collect()
+        };
+        let result: io::Result<Vec<Ready>> = write();
+        if result.is_err() {
+            (0..all.len()).for_each(|n| drop(fs::remove_file(path(n))));
+        }
+        result
+    }
+
+    /// For one that was not needed after all.
+    pub fn throw_away(&self, ready: Ready) {
+        let _ = fs::remove_file(ready.path);
+    }
+
     /// `conflicts/HASH/NAME`: the same contents again take the same place.
     fn keep_copy(&self, from: &Path, file: &str, hash: &Hash) -> io::Result<PathBuf> {
-        self.move_to(from, &self.conflicts, self.conflicts.join(&hex(hash)[..16]), file)
+        let copy = self.move_to(from, &self.conflicts, self.conflicts.join(&hex(hash)[..16]), file)?;
+        // An edit nobody else has: do not wait for `settle_down`.
+        self.settle_down()?;
+        Ok(copy)
     }
 
     fn keep_dated(&self, base: &Path, from: &Path, file: &str, hash: &Hash) -> io::Result<PathBuf> {
@@ -368,12 +425,9 @@ impl Place {
                 sync_folder_entry(&group)?;
                 fs::remove_file(from)?;
             }
-            other => {
-                other?;
-                sync_folder_entry(&group)?;
-            }
+            other => other?,
         }
-        sync_folder_entry(base)?;
+        self.filled.borrow_mut().extend([group, base.to_owned()]);
         Ok(copy)
     }
 }
@@ -482,6 +536,16 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 /// these are their contacts and plans. A leftover or a link with its name
 /// is removed, never written through.
 fn write_new(path: &Path, fill: Fill<'_>) -> io::Result<Hash> {
+    let (file, hash) = write_open(path, fill)?;
+    if let Err(e) = file.sync_all() {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(hash)
+}
+
+/// The same, but not yet safe from a power cut: call `sync_all`.
+fn write_open(path: &Path, fill: Fill<'_>) -> io::Result<(File, Hash)> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -493,6 +557,7 @@ fn write_new(path: &Path, fill: Fill<'_>) -> io::Result<Hash> {
         file.write_all(bytes)
     };
     let written = match fill {
+        Fill::Ready(ready) => return Err(io::Error::new(ErrorKind::InvalidInput, format!("{} is written", ready.path.display()))),
         Fill::Bytes(bytes) => add(bytes),
         Fill::File(from) => File::open(from).and_then(|mut from| {
             let mut piece = vec![0; 64 << 10];
@@ -504,11 +569,11 @@ fn write_new(path: &Path, fill: Fill<'_>) -> io::Result<Hash> {
             }
         }),
     };
-    if let Err(e) = written.and_then(|()| file.sync_all()) {
+    if let Err(e) = written {
         let _ = fs::remove_file(path);
         return Err(e);
     }
-    Ok(hasher.finish())
+    Ok((file, hasher.finish()))
 }
 
 /// Replaces a file only this library writes.
@@ -588,6 +653,29 @@ mod tests {
             parts.update(part);
         }
         assert_eq!(parts.finish(), hash(b"a\nb\r\r\n"));
+    }
+
+    #[test]
+    fn many_at_once_are_all_there_or_none() {
+        let base = std::env::temp_dir().join(format!("hewn-sync-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let place = Place::new(&base.join("folder"), &base.join("state"), 100);
+        private_folder(&place.folder).unwrap();
+        let left = || fs::read_dir(&place.folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let mut all = place.write_all(&[b"one", b"two", b"three"]).unwrap();
+        assert_eq!(left().len(), 3);
+        // One is used, one not needed, one left behind by a crash.
+        place.throw_away(all.pop().unwrap());
+        assert!(matches!(place.put("b.ics", Fill::Ready(all.pop().unwrap()), &[]).unwrap(), Put::Done));
+        assert_eq!(fs::read(place.folder.join("b.ics")).unwrap(), b"two");
+        place.recover(&[]).unwrap();
+        assert_eq!(left(), ["b.ics"]);
+        assert!(!place.replaced.exists() && !place.conflicts.exists());
+        // The third cannot be written.
+        private_folder(&place.folder.join(".hewn-sync.2.part")).unwrap();
+        assert!(place.write_all(&[b"one", b"two", b"three"]).is_err());
+        assert_eq!(left().len(), 2);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

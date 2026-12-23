@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
-use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Taken, beside, hash, hex, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
+use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Ready, Taken, beside, hash, hex, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
 use crate::shape::Shape;
 
 /// The state is saved after this many items, so that a sync cut short does
@@ -301,7 +301,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, counted: false, unread: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, counted: false, unread: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -546,6 +546,7 @@ pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec
             }
         }
     }
+    place.settle_down()?;
     if ours {
         place.unmark();
     }
@@ -713,6 +714,8 @@ struct Run<'a> {
     left: BTreeSet<String>,
     unsaved: usize,
     unknown: Unknown,
+    /// New versions of items, written but not in their place yet.
+    ready: HashMap<String, Ready>,
     /// The folder's mark, locked to the end of the run.
     mark: Option<Held>,
     /// This run changed something and has noted it; see `count_on`.
@@ -1290,7 +1293,31 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn take(&mut self, names: &[String], mut items: Vec<Item>) -> Result<()> {
+    fn take(&mut self, names: &[String], items: Vec<Item>) -> Result<()> {
+        self.write_ahead(&items)?;
+        let result = self.keep_all(names, items);
+        for (_, ready) in self.ready.drain() {
+            self.place.throw_away(ready);
+        }
+        result
+    }
+
+    /// Writes the contents that will most likely be needed together, which
+    /// is much faster than one by one. If that fails, each is written when
+    /// its turn comes, and what is wrong is said about that one.
+    fn write_ahead(&mut self, items: &[Item]) -> Result<()> {
+        let new = |i: &&Item| i.data.len() <= self.client.options().max_item && self.state.items.get(&i.name).is_none_or(|k| k.hash != hash(&i.data));
+        let new: Vec<&Item> = items.iter().filter(new).collect();
+        if new.len() > 1 {
+            self.still_here()?;
+            if let Ok(all) = self.place.write_all(&new.iter().map(|i| i.data.as_slice()).collect::<Vec<_>>()) {
+                self.ready = new.iter().map(|i| i.name.clone()).zip(all).collect();
+            }
+        }
+        Ok(())
+    }
+
+    fn keep_all(&mut self, names: &[String], mut items: Vec<Item>) -> Result<()> {
         for name in names {
             match items.iter().position(|i| i.name == *name) {
                 Some(at) => self.keep(items.swap_remove(at))?,
@@ -1353,7 +1380,8 @@ impl Run<'_> {
                 synced.clear();
             }
             self.still_here()?;
-            match self.place.put(&file, Fill::Bytes(&item.data), &synced) {
+            let fill = self.ready.remove(&item.name).map_or(Fill::Bytes(&item.data), Fill::Ready);
+            match self.place.put(&file, fill, &synced) {
                 Ok(Put::Done) => {}
                 Ok(Put::Kept(copy)) => self.report.conflicts.push(Conflict { file: file.clone(), copy }),
                 Ok(Put::NotAFile) => {

@@ -1310,6 +1310,7 @@ fn after_a_crash_nothing_is_left_or_lost() {
         format!(".hewn-sync-{}-{name}-{n}.tmp", hash(contents))
     };
     a.write(".hewn-sync.part", "half");
+    a.write(".hewn-sync.7.part", "half");
     a.write(&on_its_way("e1.ics", "e1.ics", 0), &event("e1", "first"));
     a.write(&on_its_way("e0.ics", "e0.ics", 0), &event("e0", "an edit"));
     // One that cannot be read stops nothing.
@@ -3044,4 +3045,43 @@ fn a_state_without_the_newer_fields() {
     // The edit is taken back as an ordinary change, and kept.
     assert_eq!(a.removed().len(), 1);
     assert!(everywhere(&a, &data).contains(&event("e0", "edited")));
+}
+
+/// When several cannot be written at once, each is written by itself, and
+/// nothing is left behind.
+#[test]
+fn items_arrive_when_they_cannot_be_written_at_once() {
+    let (data, a, _) = start(5);
+    fs::create_dir(a.file(".hewn-sync.3.part")).unwrap();
+    assert_eq!(a.sync().received.len(), 5);
+    fs::remove_dir(a.file(".hewn-sync.3.part")).unwrap();
+    data.lock().unwrap().put("e0.ics", &event("e0", "changed"));
+    data.lock().unwrap().put("e1.ics", "BEGIN:VCALENDAR");
+    a.sync();
+    let hidden: Vec<String> = fs::read_dir(a.folder()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with('.')).collect();
+    assert_eq!(hidden, [".hewn-sync"]);
+    assert_eq!(a.text("e0.ics"), event("e0", "changed"));
+}
+
+/// How long many items take: `cargo test --release --test folder -- --ignored --nocapture how_long`.
+#[test]
+#[ignore = "measures only"]
+fn how_long() {
+    let count: usize = std::env::var("HEWN_SYNC_ITEMS").map_or(1000, |s| s.parse().unwrap());
+    let (data, a, _) = start(count);
+    let time = |what: &str| {
+        let start = std::time::Instant::now();
+        a.sync();
+        println!("{what}: {:.1} s, {:.1} ms for each", start.elapsed().as_secs_f32(), start.elapsed().as_secs_f32() * 1000.0 / count as f32);
+    };
+    time("all new");
+    time("nothing to do");
+    for i in 0..count {
+        data.lock().unwrap().put(&format!("e{i}.ics"), &event(&format!("e{i}"), "changed"));
+    }
+    time("all changed there");
+    for i in 0..count {
+        a.write(&format!("e{i}.ics"), &event(&format!("e{i}"), "changed here"));
+    }
+    time("all changed here");
 }

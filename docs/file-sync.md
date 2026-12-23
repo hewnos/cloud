@@ -39,7 +39,7 @@ Tried with Nextcloud 34:
 ## Steps
 
 - [x] 1. The server side of files: find an account's files, list a folder, get and send a file as a stream, make a folder, move, remove. Tests against a server that misbehaves and against Nextcloud.
-- [ ] 2. Many files at once: measure where the time goes and write to the disk less often without losing safety. This helps calendars and contacts too.
+- [x] 2. Many files at once: measure where the time goes and write to the disk less often without losing safety. This helps calendars and contacts too. (Nearly all of it was waiting for each file to be safe on the disk. Fifty are written and started at once now, then waited for: 1,000 new items take 1 s instead of 41 s on a busy computer.)
 - [ ] 3. The state for a tree of folders, and the looking for changes on this computer.
 - [ ] 4. Deciding: one function without disk or network from (known, here, there) to what is to be done, tested with every combination.
 - [ ] 5. Doing it, with every stop and every disk fault tested, as for calendars.
