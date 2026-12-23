@@ -1687,3 +1687,113 @@ fn a_removal_that_is_not_allowed() {
     quiet(&data, &a);
     assert!(a.file("x/empty").is_dir());
 }
+
+/// Written anew while it is on its way: the new contents follow, although
+/// the size is the same.
+#[test]
+fn edited_while_it_is_sent() {
+    let (data, a) = start(&["x"]);
+    a.sync();
+    a.write("x", "one");
+    let file = a.file("x");
+    data.lock().unwrap().hook = Some(("PUT x".into(), Box::new(move |_| fs::write(file, "two").unwrap())));
+    a.sync();
+    a.sync();
+    assert_eq!(data.lock().unwrap().all()["x"].as_deref(), Some(&b"two"[..]));
+    quiet(&data, &a);
+}
+
+/// A file is exchanged for a link after it was looked at: what the link
+/// points to is not sent.
+#[test]
+fn nothing_is_sent_through_a_link() {
+    let (data, a) = start(&["y"]);
+    a.sync();
+    let secret = a.base.join("secret");
+    fs::write(&secret, "not to be sent").unwrap();
+    a.write("a first", "1");
+    a.write("b second", "2");
+    let file = a.file("b second");
+    data.lock().unwrap().hook = Some(("PUT a first".into(), Box::new(move |_| {
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(secret, file).unwrap();
+    })));
+    a.sync();
+    a.sync();
+    assert!(!data.lock().unwrap().all().values().flatten().any(|c| c == b"not to be sent"));
+}
+
+/// Many programs save by removing a file and writing it anew. If a sync
+/// looks in between, the file is not removed on the server.
+#[test]
+fn a_file_that_is_back_in_a_moment() {
+    let (data, a) = start(&["x", "y1", "y2", "y3", "y4", "y5"]);
+    a.sync();
+    fs::remove_file(a.file("x")).unwrap();
+    let file = a.file("x");
+    data.lock().unwrap().hook = Some(("PROPFIND ".into(), Box::new(move |_| fs::write(file, "saved").unwrap())));
+    let report = a.sync();
+    assert_eq!((report.removed_there.len(), data.lock().unwrap().log.iter().filter(|l| l.starts_with("DELETE")).count()), (0, 0));
+    a.sync();
+    quiet(&data, &a);
+    assert_eq!(a.read("x"), "saved");
+}
+
+/// "Put them back" is for all that are missing by now, and for this time.
+#[test]
+fn an_answer_is_for_now() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let (data, a) = start(&names);
+    a.sync();
+    a.sync();
+    names[..5].iter().for_each(|n| data.lock().unwrap().remove(n));
+    assert!(a.sync_with(Answer::None).is_err());
+    names[5..6].iter().for_each(|n| data.lock().unwrap().remove(n));
+    a.sync_with(Answer::Restore { side: HERE }).unwrap();
+    quiet(&data, &a);
+    assert_eq!(a.all().len(), 8);
+    // Later one of them is removed like any other.
+    data.lock().unwrap().remove("a");
+    assert_eq!(a.sync().removed_here, ["a"]);
+    fs::remove_file(a.file("e")).unwrap();
+    assert_eq!(a.sync().removed_there, ["e"]);
+    quiet(&data, &a);
+    // And a yes to a removal is not one to the next.
+    names[1..4].iter().for_each(|n| data.lock().unwrap().remove(n));
+    a.agree().unwrap();
+    names[5..8].iter().for_each(|n| data.lock().unwrap().remove(n));
+    assert!(a.sync_with(Answer::None).is_err());
+}
+
+/// A change the folders' tags do not tell of, as with drives from elsewhere:
+/// once a week everything is listed.
+#[test]
+fn once_a_week_everything_is_listed() {
+    use sha2::Digest;
+    let (data, a) = start(&["x/y/a", "b"]);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().things.insert("x/y/a".into(), Thing::File(100_000, b"changed without a word".to_vec()));
+    assert_eq!(a.sync(), Report::default());
+    let line = r#"{"is":1,"note":"whole_list"}"#;
+    let mark: String = sha2::Sha256::digest(line).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let mut state = fs::OpenOptions::new().append(true).open(a.state()).unwrap();
+    writeln!(state, "{mark} {line}").unwrap();
+    assert_eq!(a.sync().received, ["x/y/a"]);
+    quiet(&data, &a);
+}
+
+/// A folder that is synced too, but is another one, such as on another
+/// drive: with as many syncs behind it as ours.
+#[test]
+fn another_synced_folder_in_its_place() {
+    let (data, a) = start(&["x", "y", "z"]);
+    let b = Computer::new(&a.remote);
+    a.sync();
+    b.sync();
+    b.write("x", "of the other one");
+    fs::rename(a.folder(), a.base.join("away")).unwrap();
+    fs::rename(b.folder(), a.folder()).unwrap();
+    assert_eq!(a.sync_with(Answer::None), Err(Error::OtherFolder));
+    assert_eq!(data.lock().unwrap().all()["x"].as_deref(), Some(&b"first x"[..]));
+}
