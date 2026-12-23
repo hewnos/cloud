@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -293,6 +293,14 @@ impl Place {
             let file = known.iter().map(|k| k.0).find(|f| name_mark(f) == its_file);
             if let Some(file) = file.filter(|f| matches!(self.look(f), Ok(Look::Missing))) {
                 rename_new(&path, &self.folder.join(file))?;
+                self.changed.set(true);
+                continue;
+            }
+            // Cut off between a second name and the end of the first: the
+            // file is in its place as well.
+            let inode = |path: &Path| path.symlink_metadata().map(|m| (m.dev(), m.ino())).ok();
+            if names.iter().any(|n| !n.starts_with('.') && name_mark(n) == its_file && inode(&self.folder.join(n)) == inode(&path)) {
+                fs::remove_file(&path)?;
                 self.changed.set(true);
                 continue;
             }
@@ -606,7 +614,8 @@ fn look(path: &Path, max: usize) -> io::Result<Look> {
 /// `rename_new` for disks that cannot do it in one step.
 fn link_new(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from),
+        // Never both names: neither would be the one that counts.
+        Ok(()) => fs::remove_file(from).inspect_err(|_| drop(fs::remove_file(to))),
         Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::StorageFull) => Err(e),
         Err(_) => match to.symlink_metadata() {
             Ok(_) => Err(ErrorKind::AlreadyExists.into()),
@@ -787,6 +796,25 @@ mod tests {
             way(&a, &b).unwrap();
             assert!(!a.exists() && fs::read(&b).unwrap() == b"a");
         }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_second_name_left_behind_goes() {
+        let base = std::env::temp_dir().join(format!("hewn-sync-second-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let place = Place::new(&base.join("folder"), &base.join("state"), 100);
+        private_folder(&place.folder).unwrap();
+        let file = place.folder.join("a.ics");
+        fs::write(&file, "one").unwrap();
+        let aside = place.moving(&hash(b"two"), "a.ics").unwrap();
+        fs::hard_link(&file, &aside).unwrap();
+        place.recover(&[("a.ics", hash(b"one"), true)]).unwrap();
+        assert!(!aside.exists() && fs::read(&file).unwrap() == b"one" && !place.replaced.exists() && !place.conflicts.exists());
+        // Another file with the same contents is no second name.
+        fs::write(&aside, "one").unwrap();
+        place.recover(&[("a.ics", hash(b"one"), true)]).unwrap();
+        assert!(!aside.exists() && place.replaced.exists());
         fs::remove_dir_all(&base).unwrap();
     }
 

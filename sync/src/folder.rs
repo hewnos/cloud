@@ -1060,22 +1060,30 @@ impl Run<'_> {
     /// same item: nothing to remove and to make anew, which would look like a
     /// cancellation to others. A file that holds another UID by now is not
     /// the item's any more, nor is one that has none while the item has one:
-    /// that is another contact, saved over the first. So files may be renamed in a chain, exchanged, or
+    /// that is another contact, saved over the first. An item without a UID
+    /// keeps a file that has one now only if that is nobody else's. So files may be renamed in a chain, exchanged, or
     /// moved over one another.
     fn pair_files(&mut self, files: &Files) {
         let at_home = |known: &Known| match files.get(&known.file) {
             None => false,
             Some(Err(_)) => true,
-            Some(Ok(content)) => content.hash == known.hash || !content.whole || content.uids.len() > 1 || known.uid.is_none() || content.uid() == known.uid.as_deref(),
+            Some(Ok(content)) => content.hash == known.hash || !content.whole || content.uids.len() > 1 || content.uid() == known.uid.as_deref(),
         };
+        let perhaps = |known: &Known| known.uid.is_none() && files.contains_key(&known.file);
         let (home, away): (Vec<_>, Vec<_>) = self.state.items.iter().partition(|(_, known)| at_home(known));
         let mut names = Names::of(home.iter().map(|(_, known)| known.file.as_str()));
         let free: Vec<(&String, &Content)> = files.iter().filter_map(|(f, c)| Some((f, c.as_ref().ok()?))).filter(|(f, _)| !names.has(f)).collect();
         let away: Vec<(String, Known)> = away.into_iter().map(|(name, known)| (name.clone(), known.clone())).collect();
         let found = pair(away.iter().map(|(_, known)| (known.hash, known.uid.as_deref())), free.iter().map(|(_, content)| (content.hash, content.uid())));
-        let found: Vec<_> = found.into_iter().map(|at| at.map(|at| free[at])).collect();
+        let mut found: Vec<Option<&String>> = found.into_iter().map(|at| at.map(|at| free[at].0)).collect();
+        let taken: HashSet<&String> = found.iter().flatten().copied().collect();
+        for ((_, known), found) in away.iter().zip(&mut found) {
+            if found.is_none() && perhaps(known) && !taken.contains(&known.file) {
+                *found = Some(&known.file);
+            }
+        }
         for ((_, known), file) in away.iter().zip(&found) {
-            if let Some((file, _)) = file {
+            if let Some(file) = file {
                 names.add(file);
             } else if !files.contains_key(&known.file) {
                 names.add(&known.file);
@@ -1084,7 +1092,7 @@ impl Run<'_> {
         self.files = names;
         for ((name, known), file) in away.iter().zip(found) {
             let file = match file {
-                Some((file, _)) => file.clone(),
+                Some(file) => file.clone(),
                 None if !files.contains_key(&known.file) => continue,
                 // Gone, and its name is another item's. This is where it
                 // goes if it comes back.
@@ -1240,7 +1248,16 @@ impl Run<'_> {
         // A good server names each item sent from here in the next list. One
         // it does not name was perhaps never kept.
         look.extend(known.iter().filter(|(name, k)| !k.seen && !listed.contains_key(**name)).map(|(name, _)| (*name).clone()));
-        let (alive, unsure) = self.alive(look.iter().cloned().collect())?;
+        // Names the server calls removed and nobody here knows are mostly
+        // copies in its trash. But when something is missing they may be its
+        // new names.
+        let strange: Vec<String> = named.iter().filter(|name| !known.contains_key(name) && !listed.contains_key(*name)).cloned().collect();
+        let (mut alive, mut unsure) = self.alive(look.iter().cloned().collect())?;
+        if alive.len() + unsure.len() < look.len() && !strange.is_empty() {
+            let more = self.alive(strange)?;
+            alive.extend(more.0);
+            unsure.extend(more.1);
+        }
         for name in &unsure {
             look.remove(name);
         }
