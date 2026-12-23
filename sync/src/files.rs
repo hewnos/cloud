@@ -14,6 +14,8 @@
 //! mark or none.
 
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -93,6 +95,8 @@ pub(crate) struct Place {
     pub max: usize,
     /// Changed since the last `settle_down`.
     changed: Cell<bool>,
+    /// How many files, and how many bytes, are kept beside the state.
+    most: (usize, u64),
     /// Whether to try exchanging two files; tests turn it off.
     exchange: bool,
     /// Whether to try renaming into another folder; tests turn it off.
@@ -101,7 +105,7 @@ pub(crate) struct Place {
 
 impl Place {
     pub fn new(folder: &Path, state: &Path, max: usize) -> Self {
-        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, changed: Cell::new(false), exchange: true, rename_out: true }
+        Self { folder: folder.to_owned(), conflicts: beside(state, "conflicts"), removed: beside(state, "removed"), replaced: beside(state, "replaced"), max, changed: Cell::new(false), most: (10_000, 1 << 30), exchange: true, rename_out: true }
     }
 
     pub fn look(&self, file: &str) -> io::Result<Look> {
@@ -145,8 +149,10 @@ impl Place {
     }
 
     /// Puts contents under a name. What was there goes to the replaced files
-    /// when its hash is among `known`, and else to the conflicts.
-    pub fn put(&self, file: &str, fill: Fill<'_>, known: &[Hash]) -> io::Result<Put> {
+    /// when its hash is among `known`, and else to the conflicts. `mine`: it
+    /// was written on this computer.
+    pub fn put(&self, file: &str, fill: Fill<'_>, known: &[Hash], mine: bool) -> io::Result<Put> {
+        let known = &Synced { known, mine };
         let target = self.folder.join(file);
         if matches!(target.symlink_metadata(), Ok(m) if !m.is_file()) {
             return Ok(Put::NotAFile);
@@ -163,7 +169,7 @@ impl Place {
         result
     }
 
-    fn swap(&self, moving: &Path, target: &Path, file: &str, new: Hash, known: &[Hash]) -> io::Result<Put> {
+    fn swap(&self, moving: &Path, target: &Path, file: &str, new: Hash, known: &Synced<'_>) -> io::Result<Put> {
         for _ in 0..5 {
             match rename_new(moving, target) {
                 Ok(()) => return Ok(Put::Done),
@@ -236,7 +242,7 @@ impl Place {
         self.changed.set(true);
         let edited = match look(&moving, 0) {
             Ok(Look::File { hash, .. }) if hash == *known => {
-                self.keep_dated(&self.removed, &moving, file, &hash)?;
+                self.keep_dated(&self.removed, &moving, file, &hash, false)?;
                 return Ok(Taken::Done);
             }
             Ok(Look::File { hash, .. }) => Some(hash),
@@ -283,7 +289,7 @@ impl Place {
             let made_room = |n: &&String| !n.starts_with('.') && name_mark(n) == its_file;
             let file = file.map(str::to_owned).or_else(|| names.iter().find(made_room).cloned()).unwrap_or_else(|| format!("recovered.{}", extension(&path)));
             if saved || hex(&hash) == expected && !unseen {
-                self.keep_dated(&self.replaced, &path, &file, &hash)?;
+                self.keep_dated(&self.replaced, &path, &file, &hash, true)?;
             } else {
                 self.keep_copy(&path, &file, &hash)?;
             }
@@ -340,16 +346,85 @@ impl Place {
         self.move_to(from, &self.conflicts, self.conflicts.join(&hex(hash)[..16]), file)
     }
 
-    fn keep_dated(&self, base: &Path, from: &Path, file: &str, hash: &Hash) -> io::Result<PathBuf> {
-        self.move_to(from, base, base.join(format!("{}-{}", seconds(), &hex(hash)[..16])), file)
+    /// `replaced/SECONDS-HASH/NAME`, with `-mine` for those that go last.
+    fn keep_dated(&self, base: &Path, from: &Path, file: &str, hash: &Hash, mine: bool) -> io::Result<PathBuf> {
+        self.move_to(from, base, base.join(format!("{}-{}{}", seconds(), &hex(hash)[..16], if mine { MINE } else { "" })), file)
+    }
+
+    /// Moves a conflict's copy to the replaced files.
+    pub fn set_aside(&self, copy: &Path, file: &str) -> io::Result<()> {
+        if let Look::File { hash, .. } = look(copy, 0)? {
+            self.keep_dated(&self.replaced, copy, file, &hash, true)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps a version that never was in the folder with the replaced files,
+    /// unless it is there already.
+    pub fn keep_version(&self, file: &str, data: &[u8]) -> io::Result<()> {
+        let mark = hex(&hash(data))[..16].to_owned();
+        let there = fs::read_dir(&self.replaced).into_iter().flatten().flatten().any(|group| group.file_name().to_string_lossy().contains(&mark) && group.path().join(file).exists());
+        if there {
+            return Ok(());
+        }
+        let group = self.replaced.join(format!("{}-{mark}{MINE}", seconds()));
+        private_folder(&group)?;
+        let part = group.join(PART);
+        write_new(&part, Fill::Bytes(data))?;
+        fs::rename(part, group.join(file))?;
+        sync_folder_entry(&group)?;
+        sync_folder_entry(&self.replaced)
+    }
+
+    /// Holds what is kept beside the state within its limits: of each file
+    /// the ten latest versions that came from the server, and so much of all
+    /// together. The oldest go first; those written on this computer go after
+    /// the server's, and removed files last. Whether any went for the second
+    /// reason.
+    pub fn trim(&self) -> bool {
+        let mut all = Vec::new();
+        for (base, removed) in [(&self.replaced, false), (&self.removed, true)] {
+            for group in fs::read_dir(base).into_iter().flatten().flatten() {
+                let name = group.file_name().to_string_lossy().into_owned();
+                let Some(at) = removed_at(&name) else { continue };
+                let rank = if removed { 2 } else { u8::from(name.ends_with(MINE)) };
+                for file in fs::read_dir(group.path()).into_iter().flatten().flatten() {
+                    all.push((rank, at, file.metadata().map_or(0, |m| m.len()), file.file_name(), file.path()));
+                }
+            }
+        }
+        all.sort();
+        let drop = |path: &Path| {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir(parent(path));
+        };
+        let mut of_one: HashMap<OsString, usize> = HashMap::new();
+        let mut kept = Vec::new();
+        for (rank, _, size, file, path) in all.into_iter().rev() {
+            let count = of_one.entry(file).or_default();
+            *count += usize::from(rank == 0);
+            if *count > 10 && rank == 0 {
+                drop(&path);
+            } else {
+                kept.push((size, path));
+            }
+        }
+        let (mut files, mut bytes) = (kept.len(), kept.iter().map(|k| k.0).sum::<u64>());
+        let mut any = false;
+        while files > self.most.0 || bytes > self.most.1 {
+            let Some((size, path)) = kept.pop() else { break };
+            drop(&path);
+            (files, bytes, any) = (files - 1, bytes - size, true);
+        }
+        any
     }
 
     /// For the old version once the new one is in its place.
-    fn retire(&self, old: &Path, file: &str, hash: &Hash, new: Hash, known: &[Hash]) -> io::Result<Put> {
+    fn retire(&self, old: &Path, file: &str, hash: &Hash, new: Hash, synced: &Synced<'_>) -> io::Result<Put> {
         if *hash == new {
             fs::remove_file(old)?;
-        } else if known.contains(hash) {
-            self.keep_dated(&self.replaced, old, file, hash)?;
+        } else if synced.known.contains(hash) {
+            self.keep_dated(&self.replaced, old, file, hash, synced.mine)?;
         } else {
             return self.keep_copy(old, file, hash).map(Put::Kept);
         }
@@ -377,6 +452,15 @@ impl Place {
         Ok(copy)
     }
 }
+
+/// What the last sync left in a place, and whether it was written on this
+/// computer.
+struct Synced<'a> {
+    known: &'a [Hash],
+    mine: bool,
+}
+
+const MINE: &str = "-mine";
 
 /// The ending for a file whose name is not known any more.
 fn extension(path: &Path) -> &'static str {
@@ -469,10 +553,16 @@ fn look(path: &Path, max: usize) -> io::Result<Look> {
 /// Renames only if nothing has the new name.
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => match to.symlink_metadata() {
-            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
-            Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
-            Err(e) => Err(e),
+        // A second name is never made over a file either. Without those too
+        // there is only looking first.
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => match fs::hard_link(from, to) {
+            Ok(()) => fs::remove_file(from),
+            Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound | ErrorKind::StorageFull) => Err(e),
+            Err(_) => match to.symlink_metadata() {
+                Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(from, to),
+                Err(e) => Err(e),
+            },
         },
         other => Ok(other?),
     }
@@ -591,6 +681,42 @@ mod tests {
     }
 
     #[test]
+    fn what_is_kept_has_limits() {
+        let base = std::env::temp_dir().join(format!("hewn-sync-trim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut place = Place::new(&base.join("folder"), &base.join("state"), 100);
+        let keep = |base: &Path, at: u64, mine: &str, file: &str| {
+            let group = base.join(format!("{at}-{file}{at}{mine}"));
+            private_folder(&group).unwrap();
+            fs::write(group.join(file), b"12345").unwrap();
+        };
+        let left = |base: &Path| {
+            let mut all: Vec<u64> = fs::read_dir(base).unwrap().map(|g| removed_at(g.unwrap().file_name().to_str().unwrap()).unwrap()).collect();
+            all.sort_unstable();
+            all
+        };
+        // Of one file the ten latest of the server's, and all from here.
+        (0..15).for_each(|at| keep(&place.replaced, at, "", "a.ics"));
+        (20..35).for_each(|at| keep(&place.replaced, at, MINE, "a.ics"));
+        keep(&place.replaced, 1, "", "b.ics");
+        (0..5).for_each(|at| keep(&place.removed, at, "", "a.ics"));
+        assert!(!place.trim());
+        assert_eq!(left(&place.replaced), [vec![1], (5..15).collect(), (20..35).collect()].concat());
+        // Of all together: the server's go first, then those from here.
+        place.most = (18, 1000);
+        assert!(place.trim());
+        assert_eq!((left(&place.replaced), left(&place.removed).len()), ((22..35).collect(), 5));
+        place.most = (1000, 5 * 7);
+        assert!(place.trim() && !place.trim());
+        assert_eq!((left(&place.replaced), left(&place.removed).len()), (vec![33, 34], 5));
+        // The same version is kept once.
+        place.keep_version("a.ics", b"theirs").unwrap();
+        place.keep_version("a.ics", b"theirs").unwrap();
+        assert_eq!(left(&place.replaced).len(), 3);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn putting_and_taking_with_and_without_exchange() {
         for (exchange, rename_out) in [(true, true), (false, true), (true, false)] {
             let base = std::env::temp_dir().join(format!("hewn-sync-files-{}-{exchange}-{rename_out}", std::process::id()));
@@ -599,13 +725,13 @@ mod tests {
             private_folder(&place.folder).unwrap();
             (place.exchange, place.rename_out) = (exchange, rename_out);
             let file = place.folder.join("a.ics");
-            assert!(matches!(place.put("a.ics", Fill::Bytes(b"one"), &[]).unwrap(), Put::Done));
-            assert!(matches!(place.put("a.ics", Fill::Bytes(b"two"), &[hash(b"one")]).unwrap(), Put::Done));
+            assert!(matches!(place.put("a.ics", Fill::Bytes(b"one"), &[], false).unwrap(), Put::Done));
+            assert!(matches!(place.put("a.ics", Fill::Bytes(b"two"), &[hash(b"one")], false).unwrap(), Put::Done));
             assert!(!place.conflicts.exists());
             let group = fs::read_dir(&place.replaced).unwrap().next().unwrap().unwrap().path();
             assert_eq!(fs::read(group.join("a.ics")).unwrap(), b"one");
             fs::write(&file, "edited").unwrap();
-            let Put::Kept(copy) = place.put("a.ics", Fill::Bytes(b"three"), &[hash(b"two")]).unwrap() else { panic!() };
+            let Put::Kept(copy) = place.put("a.ics", Fill::Bytes(b"three"), &[hash(b"two")], false).unwrap() else { panic!() };
             assert_eq!((fs::read(copy).unwrap(), fs::read(&file).unwrap()), (b"edited".to_vec(), b"three".to_vec()));
 
             assert!(matches!(place.take_away("a.ics", &hash(b"two")).unwrap(), Taken::Edited));
@@ -625,7 +751,7 @@ mod tests {
             }
 
             std::os::unix::fs::symlink("elsewhere", &file).unwrap();
-            assert!(matches!(place.put("a.ics", Fill::Bytes(b"four"), &[]).unwrap(), Put::NotAFile));
+            assert!(matches!(place.put("a.ics", Fill::Bytes(b"four"), &[], false).unwrap(), Put::NotAFile));
             fs::remove_file(&file).unwrap();
             assert_eq!(fs::read_dir(&place.folder).unwrap().count(), 0);
             fs::remove_dir_all(&base).unwrap();

@@ -310,12 +310,17 @@ impl Client {
         Ok(found)
     }
 
-    /// Reads items. Those no longer on the server are left out.
+    /// Reads items. Those no longer on the server are left out. `TooLarge`
+    /// when they are larger than one answer may be: ask for fewer.
     pub fn read(&self, collection: &Collection, names: &[String]) -> Result<Vec<Item>> {
         let url = self.address(collection)?;
         let mut items = Vec::with_capacity(names.len());
         for part in names.chunks(BATCH) {
             self.read_part(collection.collection_type, &url, part, true, &mut |item| items.push(item))?;
+            // As much as one answer may have: more would fill the memory.
+            if names.len() > 1 && items.iter().map(|i| i.data.len()).sum::<usize>() > self.options().max_answer {
+                return Err(Error::TooLarge);
+            }
         }
         Ok(items)
     }

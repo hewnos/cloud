@@ -66,6 +66,13 @@ struct Data {
     swallows_with_tag: bool,
     /// every change changes a line of the item and gives no tag.
     stamps: bool,
+    requests: u32,
+    /// Answers 500 to every request for single items.
+    no_items: bool,
+    /// Lists nothing any more, but has it.
+    unlisted: bool,
+    /// Every item is new at each list.
+    churn: bool,
     /// Runs before the next list is made.
     hook: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -121,6 +128,7 @@ fn serve(data: &Shared) -> String {
 }
 
 fn one(stream: TcpStream, data: &mut Data) {
+    data.requests += 1;
     if let Some(left) = &mut data.requests_left {
         if *left == 0 {
             return;
@@ -161,11 +169,19 @@ fn one(stream: TcpStream, data: &mut Data) {
             if let Some(hook) = data.hook.take() {
                 hook();
             }
+            if data.churn {
+                let all: Vec<String> = data.items.keys().cloned().collect();
+                let n = data.count;
+                for name in all {
+                    let uid = uid_of(&data.items[&name].1);
+                    data.put(&name, &event(&uid, &format!("made at {n}")));
+                }
+            }
             let token = body.split("<d:sync-token>").nth(1).unwrap().split('<').next().unwrap();
             if data.no_tokens {
                 (415, String::new(), String::new())
             } else if token.is_empty() {
-                let all: String = data.items.iter().map(|(n, i)| entry(n, i.0, None)).collect();
+                let all: String = data.items.iter().filter(|_| !data.unlisted).map(|(n, i)| entry(n, i.0, None)).collect();
                 list(format!("{all}<d:sync-token>{}</d:sync-token>", data.count))
             } else if token.parse::<u64>().unwrap() < data.forgotten {
                 (403, String::new(), "<d:error xmlns:d=\"DAV:\"><d:valid-sync-token/></d:error>".into())
@@ -186,7 +202,7 @@ fn one(stream: TcpStream, data: &mut Data) {
             let names: Vec<String> = body.split("<d:href>/cal/").skip(1).map(|p| decode(p.split('<').next().unwrap())).collect();
             let spoiled = data.poison.as_ref().is_some_and(|p| names.contains(p)) || data.poisons.iter().any(|p| names.contains(p));
             let names = names.into_iter();
-            if spoiled { (500, String::new(), String::new()) } else { list(names.filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
+            if spoiled || data.no_items { (500, String::new(), String::new()) } else { list(names.filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
         }
         "PROPFIND" => {
             let mut all: String = data.items.iter().take(data.list_only.unwrap_or(usize::MAX)).map(|(n, i)| entry(n, i.0, None)).collect();
@@ -1196,7 +1212,7 @@ fn a_pipe_does_not_block() {
     for name in ["new.ics", "e0.ics"] {
         let _ = fs::remove_file(a.file(name));
         assert!(std::process::Command::new("mkfifo").arg(a.file(name)).status().unwrap().success());
-        data.lock().unwrap().put(name, &event(name, "x"));
+        data.lock().unwrap().put(name, &event(name.trim_end_matches(".ics"), "x"));
     }
     let start = std::time::Instant::now();
     let report = a.sync();
@@ -2101,6 +2117,9 @@ fn r3_child() {
     let mut c = Computer::new(&address);
     let _ = fs::remove_dir_all(&c.base);
     c.base = base.into();
+    if std::env::var_os("R5_CARDS").is_some() {
+        c.collection.collection_type = CollectionType::AddressBook;
+    }
     match std::env::var("R3_DO").unwrap().as_str() {
         "sync" => println!("child: {:?}", c.sync_with(Answer::None)),
         "adopt" => println!("child: {:?}", c.sync_with(Answer::UseThisFolder)),
@@ -3044,4 +3063,508 @@ fn a_state_without_the_newer_fields() {
     // The edit is taken back as an ordinary change, and kept.
     assert_eq!(a.removed().len(), 1);
     assert!(everywhere(&a, &data).contains(&event("e0", "edited")));
+}
+
+// Found by the fifth review.
+
+fn json(a: &Computer) -> serde_json::Value { serde_json::from_slice(&fs::read(a.state()).unwrap()).unwrap() }
+fn there(data: &Shared) -> Vec<(String, String)> { data.lock().unwrap().items.iter().map(|(n, i)| (n.clone(), i.1.lines().filter(|l| l.starts_with("UID") || l.starts_with("SUMMARY") || l.starts_with("FN")).collect::<Vec<_>>().join(" "))).collect() }
+fn has(all: &[String], text: &str) -> bool { all.iter().any(|t| t == text) }
+
+/// The disk with the state is full for two syncs; the folder can be written.
+#[test]
+fn r5_state_disk_full_twice() {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, a, _) = start(8);
+    a.sync(); a.sync();
+    a.write("e1.ics", &event("e1", "an edit that waits"));
+    let state = a.base.join("state");
+    for i in 0..3 {
+        data.lock().unwrap().put("e0.ics", &event("e0", &format!("there {i}")));
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+        println!("full {i}: {:?}  mark {}", a.sync_with(Answer::None), a.text(".hewn-sync").trim());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let r = a.sync_with(Answer::None);
+    println!("room again: {r:?} state {}", json(&a)["folder"]);
+    assert!(r.is_ok(), "its own folder is taken for another: {r:?}");
+}
+
+/// A server that makes its items anew at every request (a time stamp in each).
+#[test]
+fn r5_kept_versions_without_end() {
+    let (data, a, _) = start(20);
+    data.lock().unwrap().churn = true;
+    for _ in 0..30 { a.sync(); }
+    let kept = replaced_files(&a.state()).unwrap().len();
+    println!("{kept} kept versions of 20 items after 30 syncs");
+    assert!(kept <= 20 * 10, "{kept}");
+}
+
+/// All items on the server become other people's, under the same names.
+#[test]
+fn r5_the_server_replaces_all_items_under_their_names() {
+    let (data, a, _) = start(10);
+    a.sync(); a.sync();
+    for i in 0..10 { data.lock().unwrap().put(&format!("e{i}.ics"), &event(&format!("other {i}"), "somebody else's")); }
+    let r = a.sync_with(Answer::None);
+    println!("{:?}", r.as_ref().map(|r| (&r.received, &r.removed_here, &r.problems)));
+    println!("removed {} replaced {}", a.removed().len(), replaced_files(&a.state()).unwrap().len());
+    assert!(r.is_err(), "ten items are gone here, unasked, and not in removed_here");
+}
+
+/// UIDs of a megabyte: they are all kept in the state.
+#[test]
+fn r5_long_uids_fill_the_state() {
+    let (data, a, _) = start(0);
+    for i in 0..60 { data.lock().unwrap().put(&format!("e{i}.ics"), &event(&format!("{i}-{}", "x".repeat(1 << 20)), "x")); }
+    a.sync();
+    let size = fs::metadata(a.state()).unwrap().len();
+    println!("state: {size}");
+    assert!(size < 1 << 20, "{size}");
+}
+
+/// The file is renamed after the conflict and before the answer.
+#[test]
+fn r5_mine_after_a_rename_that_is_not_synced() {
+    for one_uid in [true, false] {
+        let (data, a, _) = start(8);
+        a.sync();
+        data.lock().unwrap().one_uid = one_uid;
+        a.write("e0.ics", &event("e0", "mine"));
+        data.lock().unwrap().put("e0.ics", &event("e0", "theirs"));
+        let c = a.sync().conflicts;
+        fs::rename(a.file("e0.ics"), a.file("Lunch.ics")).unwrap();
+        settle(&a.folder(), &a.state(), &c[0], Settle::Mine).unwrap();
+        for _ in 0..2 { println!("{one_uid} {:?}", a.sync()); }
+        println!("{:?} {:?} {:?}", a.files().keys(), there(&data), a.status().problems);
+        assert_eq!((a.files().len(), a.status().problems.len()), (8, 0), "{one_uid}: doubled");
+    }
+}
+
+/// Two people, one file name; the one here has no UID.
+#[test]
+fn r5_two_people_one_conflict_and_theirs() {
+    let (data, a) = contacts();
+    a.sync();
+    a.write("contact.vcf", &card(None, "Anna"));
+    data.lock().unwrap().put("contact.vcf", &card(Some("z"), "Zoe"));
+    let c = a.sync().conflicts;
+    println!("{c:?}");
+    if let Some(c) = c.first() { settle(&a.folder(), &a.state(), c, Settle::Theirs).unwrap(); }
+    a.sync();
+    assert!(has(&everywhere(&a, &data), &card(None, "Anna")), "Anna is nowhere: the question was not about her");
+}
+
+/// A run that changes nothing, with a server that gives no tags and no tokens.
+#[test]
+fn r5_a_run_that_changes_nothing_writes_nothing() {
+    let (data, a, _) = start(3);
+    { let mut d = data.lock().unwrap(); (d.no_tags, d.no_tokens) = (true, true); }
+    a.sync(); a.sync();
+    let before = fs::read(a.file(".hewn-sync")).unwrap();
+    println!("{:?}", a.sync());
+    assert_eq!(before, fs::read(a.file(".hewn-sync")).unwrap());
+}
+
+/// The server lists nothing and fails over single items.
+#[test]
+fn r5_requests_of_a_server_that_fails() {
+    let (data, a, _) = start(1000);
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); d.no_items = true; d.unlisted = true; d.forgotten = d.count + 1; d.requests = 0; }
+    let r = a.sync_with(Answer::None);
+    let n = data.lock().unwrap().requests;
+    println!("{n} requests, {:?}", r.map(|r| r.problems.len()));
+    assert!(n < 200, "{n} requests in one sync, all failing");
+}
+
+/// A server that gives items a name and a UID of its own.
+#[test]
+fn r5_own_names_and_own_uids() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().own_names = true;
+    a.sync();
+    a.write("lunch.ics", &event("lunch", "x"));
+    for day in 0..12 {
+        a.sync();
+        let mut d = data.lock().unwrap();
+        for (n, i) in d.items.iter_mut() { if n.starts_with("srv") { i.1 = i.1.replace("UID:lunch", &format!("UID:{n}")); } }
+        drop(d);
+        a.change_state(|s| for i in s["items"].as_object_mut().unwrap().values_mut() { if i["tried"].is_u64() { i["tried"] = (i["tried"].as_u64().unwrap() - 86_400).into(); } });
+        println!("{day}: {} there", there(&data).len());
+    }
+    assert!(there(&data).len() <= 7, "one more each day: {}", there(&data).len());
+}
+
+/// Many items under new names: how long does pairing take?
+#[test]
+#[ignore = "measures only"]
+fn r5_pairing_many() {
+    let n = std::env::var("R5_N").map_or(3000, |s| s.parse().unwrap());
+    let (data, a, _) = start(n);
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); let items = std::mem::take(&mut d.items); d.forgotten = d.count + 1;
+      for (name, i) in items { d.count += 1; let c = d.count; let h = (name.len() as u64 + c).wrapping_mul(0x9E37_79B9_7F4A_7C15); d.items.insert(format!("{h:016x}.ics"), (c, i.1.replace("first", "again"))); } }
+    let t = std::time::Instant::now();
+    let r = a.sync_with(Answer::None);
+    println!("{n}: {:?} {:?}", t.elapsed(), r.map(|r| r.received.len()));
+}
+
+/// Changes at random on both sides, also in the middle of a sync, with every
+/// bad habit of the server. Every text that nobody removed or replaced
+/// himself is somewhere after each step.
+#[test]
+fn r5_nothing_is_lost_at_random() {
+    use std::collections::BTreeSet;
+    let number = |what: &str, or: u64| std::env::var(what).map_or(or, |s| s.parse().unwrap());
+    let first = number("R5_FIRST", 1);
+    let mut bad: Vec<String> = Vec::new();
+    let kills = std::env::var_os("R5_KILLS").is_some();
+    let (mut syncs, mut conflicts_seen, mut questions) = (0, 0, 0);
+    let (begun, seconds, mut seeds) = (std::time::Instant::now(), number("R5_SECONDS", 500), 0);
+    for seed in first..first + number("R5_SEEDS", 25) {
+        if begun.elapsed().as_secs() > seconds { break; }
+        seeds += 1;
+        let mut x: u64 = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+        let data = Shared::default();
+        let address = serve(&data);
+        let mut a = Computer::new(&address);
+        a.collection.collection_type = CollectionType::AddressBook;
+        let live: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+        let no_uids = seed % 3 != 0;
+        let mut count = 0;
+        let mut log: Vec<String> = Vec::new();
+        for i in 0..6 { let t = card((i % 2 == 0 || !no_uids).then_some(&format!("e{i}")), &format!("first {i}")); live.lock().unwrap().insert(t.clone()); data.lock().unwrap().put(&format!("e{i}.vcf"), &t); }
+        { let mut d = data.lock().unwrap(); d.no_tokens = next(4) == 0; d.one_uid = next(2) == 0; }
+        let _ = a.try_sync(true);
+        let mut backup = { let d = data.lock().unwrap(); (d.items.clone(), d.count, d.log.len()) };
+        let kept = |a: &Computer| -> Vec<String> { [a.copies(), a.removed(), replaced_files(&a.state()).unwrap().iter().map(|r| fs::read_to_string(&r.copy).unwrap()).collect()].concat() };
+        // The person takes a text away.
+        let gone_here = |a: &Computer, text: &str| { if !a.files().values().any(|t| t == text) { live.lock().unwrap().remove(text); } };
+        'steps: for step in 0..60 {
+            let files: Vec<String> = a.files().into_keys().collect();
+            let names: Vec<String> = data.lock().unwrap().items.keys().cloned().collect();
+            let what = match (std::env::var_os("R5_DOUBLES").is_some(), next(22)) { (true, 16) => 18, (_, w) => w };
+            count += 1;
+            let title = format!("t{seed}-{count}");
+            if files.len() >= 2 && names.len() >= 2 {
+                let (f, g) = (files[next(files.len())].clone(), files[next(files.len())].clone());
+                let (m, k) = (names[next(names.len())].clone(), names[next(names.len())].clone());
+                log.push(format!("{step}: {what} {f} {g} | {m} {k} {title}"));
+                let uid_line = |t: &str| t.lines().find(|l| l.starts_with("UID:")).map(|l| l[4..].to_owned());
+                match what {
+                    0 | 1 => { // a new item, perhaps over another
+                        let uid = (next(3) > 0 || !no_uids).then(|| format!("u{seed}-{count}"));
+                        let n = format!("n{}.vcf", next(6)); let t = card(uid.as_deref(), &title);
+                        let old = a.files().get(&n).cloned(); a.write(&n, &t); live.lock().unwrap().insert(t); if let Some(o) = old { gone_here(&a, &o); } }
+                    2..=4 => { let old = a.text(&f); let t = card(uid_line(&old).as_deref(), &title); a.write(&f, &t); live.lock().unwrap().insert(t); gone_here(&a, &old); }
+                    5 => { let n = a.file(&format!("n{}.vcf", next(6))); let old = fs::read_to_string(&n).ok(); fs::rename(a.file(&f), n).unwrap(); if let Some(o) = old { gone_here(&a, &o); } }
+                    6 if f != g => swap_files(&a, &f, &g),
+                    7 if f != g => { let old = a.text(&g); fs::rename(a.file(&f), a.file(&g)).unwrap(); gone_here(&a, &old); }
+                    8 => { let old = a.text(&f); fs::remove_file(a.file(&f)).unwrap(); gone_here(&a, &old); }
+                    9..=13 => {
+                        let mut d = data.lock().unwrap();
+                        let before: Vec<String> = d.items.values().map(|i| i.1.clone()).collect();
+                        match (what, next(4)) {
+                            (9, 0) => { backup = (d.items.clone(), d.count, d.log.len()); }
+                            (9, 1) => { let (i, c, l) = backup.clone(); d.items = i; d.count = if std::env::var_os("R5_REUSE").is_some() { c } else { d.count + 1000 * next(2) as u64 }; d.log.truncate(l); log.push("   restored".into()); }
+                            (9, 2) => { let items = std::mem::take(&mut d.items); for (n, i) in items { d.count += 1; let c = d.count; d.log.push((c, n)); d.put(&format!("r{c}.vcf"), &i.1); } log.push("   all renamed there".into()); }
+                            (9, _) => { d.forgotten = d.count; }
+                            (10 | 11, _) => { let u = uid_line(&d.items[&m].1); let t = card(u.as_deref(), &title); live.lock().unwrap().insert(t.clone()); d.put(&m, &t); }
+                            (12, 0 | 1) => { let uid = (next(3) > 0 || !no_uids).then(|| format!("s{seed}-{count}")); let t = card(uid.as_deref(), &title); live.lock().unwrap().insert(t.clone()); d.put(&format!("n{}.vcf", next(6)), &t); }
+                            (12, _) => { let (p, q) = (d.items[&m].1.clone(), d.items[&k].1.clone()); d.put(&m, &q); d.put(&k, &p); }
+                            (_, 0) => { let t = d.items[&m].1.clone(); d.delete(&m); let c = d.count; d.put(&format!("r{c}.vcf"), &t); }
+                            _ => d.delete(&m),
+                        }
+                        let after: Vec<String> = d.items.values().map(|i| i.1.clone()).collect();
+                        let mine: Vec<String> = [a.files().into_values().collect(), kept(&a)].concat();
+                        for t in before { if !after.contains(&t) && !mine.contains(&t) { live.lock().unwrap().remove(&t); } }
+                    }
+                    14 => {
+                        let mut d = data.lock().unwrap();
+                        let n = next(11);
+                        log.push(format!("   habit {n}"));
+                        match n {
+                            0 => d.swallows ^= true, 1 => d.swallows_with_tag ^= true, 2 => d.own_names ^= true, 3 => d.lies ^= true,
+                            4 => d.full ^= true, 5 => d.never_matches ^= true, 6 => d.no_tokens ^= true, 7 => d.fixed_uid ^= true,
+                            8 => d.lose_answer = Some(format!("n{}.vcf", next(6))),
+                            9 => d.dislikes = (next(2) == 0).then(|| (f.clone(), [403, 409, 500][next(3)])),
+                            _ => d.poison = (next(2) == 0).then(|| m.clone()),
+                        }
+                    }
+                    15 => if let Some(c) = conflicts(&a.state()).unwrap().first() {
+                        let how = [Settle::Mine, Settle::Both, Settle::Theirs][next(3)];
+                        let t = fs::read_to_string(&c.copy).unwrap();
+                        log.push(format!("   settle {c:?} {how:?}"));
+                        let ok = settle(&a.folder(), &a.state(), c, how).is_ok();
+                        if ok && how != Settle::Mine { live.lock().unwrap().remove(&t); }
+                    }
+                    16 => if let Some(r) = removed_files(&a.state()).unwrap().first() { let r2 = put_back(&a.folder(), &a.state(), r); log.push(format!("   put back {} {r2:?}", r.file)); }
+                    17 if next(3) == 0 => { let _ = fs::remove_file(a.state()); log.push("   state lost".into()); }
+                    _ => {
+                        if next(4) == 0 { data.lock().unwrap().requests_left = Some(next(8) as u32); }
+                        else if next(3) == 0 {
+                            // Somebody edits, removes or renames in the middle.
+                            let (folder, live, t2, n, how) = (a.folder(), live.clone(), title.clone(), next(8) as u32, next(4));
+                            log.push(format!("   at request {n}: {how} {f} {g}"));
+                            data.lock().unwrap().at_request = Some((n, Box::new(move || {
+                                let Ok(old) = fs::read_to_string(folder.join(&f)) else { return };
+                                let t = card(old.lines().find(|l| l.starts_with("UID:")).map(|l| &l[4..]), &t2);
+                                let over = fs::read_to_string(folder.join(&g)).ok();
+                                match how {
+                                    0 | 1 => { fs::write(folder.join("new.tmp"), &t).unwrap(); fs::rename(folder.join("new.tmp"), folder.join(&f)).unwrap(); live.lock().unwrap().insert(t); }
+                                    2 => fs::remove_file(folder.join(&f)).unwrap(),
+                                    _ => fs::rename(folder.join(&f), folder.join(&g)).unwrap(),
+                                }
+                                let now: Vec<String> = fs::read_dir(&folder).unwrap().filter_map(|e| fs::read_to_string(e.unwrap().path()).ok()).collect();
+                                for o in [Some(old), over].into_iter().flatten() { if !now.contains(&o) { live.lock().unwrap().remove(&o); } }
+                            })));
+                        }
+                        if kills && next(3) == 0 {
+                            let (call, n, exchange) = (["rename", "renameat2", "unlink", "mkdir", "connect", "pwrite64"][next(6)], 1 + next(14), next(3) > 0);
+                            // SAFETY of a test: read by the child only.
+                            let died = r5_killed(&a, &address, call, n, exchange);
+                            syncs += 1;
+                            if std::env::var_os("R5_TRACE").is_some() { log.push(picture(&a, &data)); }
+                            log.push(format!("   killed at {call} {n} exchange {exchange}: {died}"));
+                        }
+                        let mut answer = Answer::None;
+                        for _ in 0..if kills && next(3) == 0 { 0 } else { 4 } {
+                            let r = a.sync_with(answer);
+                            syncs += 1;
+                            log.push(format!("   {answer:?}: {r:?}"));
+                            if let Ok(r) = &r { conflicts_seen += r.conflicts.len(); }
+                            answer = match r {
+                                Err(Error::ManyRemovals { side, .. }) => { questions += 1; if next(2) == 0 { Answer::Remove { side } } else { Answer::Restore { side } } }
+                                Err(Error::OtherFolder) => { log.push("   OTHER FOLDER".into()); Answer::UseThisFolder }
+                                _ => break,
+                            };
+                        }
+                        { let mut d = data.lock().unwrap(); d.requests_left = None; d.at_request = None; }
+                        for c in conflicts(&a.state()).unwrap() {
+                            let (mine, theirs) = (uid_line(&fs::read_to_string(&c.copy).unwrap()), a.files().get(&c.file).and_then(|t| uid_line(t)));
+                            if mine.is_some() && theirs.is_some() && mine != theirs && !log.iter().any(|l| l.starts_with("   settle") || l.contains("X")) { log.push("   (conflict file holds another by now)".into()); }
+                        }
+                    }
+                }
+            }
+            if std::env::var_os("R5_TRACE").is_some() { log.push(picture(&a, &data)); }
+            let mut all = everywhere(&a, &data);
+            all.extend(fs::read_dir(a.folder()).unwrap().map(|e| e.unwrap()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).map(|e| fs::read_to_string(e.path()).unwrap()));
+            let lost: Vec<String> = live.lock().unwrap().iter().filter(|t| !all.contains(t)).cloned().collect();
+            if !lost.is_empty() { bad.push(format!("seed {seed} step {step}: LOST {lost:?}\n{}", log.join("\n"))); break 'steps; }
+        }
+        // All habits off: do both sides agree in the end?
+        { let mut d = data.lock().unwrap(); (d.swallows, d.swallows_with_tag, d.own_names, d.lies, d.full, d.never_matches, d.fixed_uid) = Default::default(); (d.poison, d.dislikes, d.lose_answer) = Default::default(); d.one_uid = false; d.forgotten = d.count + 1; }
+        for _ in 0..4 {
+            if a.state().exists() { a.change_state(|s| for i in s["items"].as_object_mut().unwrap().values_mut() { if i["tried"].is_u64() { i["tried"] = 0.into(); i["tries"] = 1.into(); } }); }
+            let r = a.try_sync(true); log.push(format!("end: {r:?}"));
+            if std::env::var_os("R5_TRACE").is_some() { log.push(picture(&a, &data)); }
+        }
+        let sorted = |mut v: Vec<String>| { v.sort(); v };
+        let (mine, theirs) = (sorted(a.files().into_values().collect()), sorted(data.lock().unwrap().items.values().map(|i| i.1.clone()).collect()));
+        if mine != theirs { bad.push(format!("seed {seed}: SIDES DIFFER {} {}\n mine {:?}\n theirs {:?}\n{}", mine.len(), theirs.len(), mine.iter().filter(|t| !theirs.contains(t)).collect::<Vec<_>>(), theirs.iter().filter(|t| !mine.contains(t)).collect::<Vec<_>>(), log.join("\n"))); }
+        let doubled: Vec<&String> = theirs.iter().enumerate().filter(|(i, t)| theirs[..*i].contains(t)).map(|(_, t)| t).collect();
+        if std::env::var_os("R5_DOUBLES").is_some() && !doubled.is_empty() && !["put back", "state lost", "restored", "habit 0", "habit 1", "habit 2", "OTHER"].iter().any(|w| log.iter().any(|l| l.contains(w) && !l.starts_with("end"))) {
+            bad.push(format!("seed {seed}: DOUBLED {doubled:?}\n{}", log.join("\n")));
+        }
+        let all = everywhere(&a, &data);
+        let lost: Vec<String> = live.lock().unwrap().iter().filter(|t| !all.contains(t)).cloned().collect();
+        if !lost.is_empty() { bad.push(format!("seed {seed} end: LOST {lost:?}\n{}", log.join("\n"))); }
+        if log.iter().any(|l| l.contains("OTHER FOLDER")) { bad.push(format!("seed {seed}: OTHERFOLDER\n{}", log.join("\n"))); }
+    }
+    println!("{seeds} seeds, {syncs} syncs, {conflicts_seen} conflicts, {questions} questions, {} bad", bad.len());
+    bad.sort_by_key(|b| b.len());
+    for b in &bad { println!("BAD {}", b.lines().next().unwrap()); }
+    for b in bad.iter().take(3) { println!("---- {b}"); }
+    assert!(bad.is_empty());
+}
+
+fn r5_killed(a: &Computer, address: &str, syscall: &str, n: usize, exchange: bool) -> bool {
+    let mut s = std::process::Command::new("strace");
+    s.args(["-f", "-qq", "-o", "/dev/null", "-e", &format!("trace={syscall},renameat2")]);
+    if !exchange { s.args(["-e", "inject=renameat2:error=EINVAL"]); }
+    s.args(["-e", &format!("inject={syscall}:signal=KILL:when={n}")]);
+    s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+    s.env("R3_BASE", &a.base).env("R3_ADDRESS", address).env("R3_DO", "sync").env("R5_CARDS", "1");
+    !String::from_utf8_lossy(&s.output().unwrap().stdout).contains("child: ")
+}
+
+fn short(t: &str) -> String { t.lines().filter(|l| l.starts_with("UID") || l.starts_with("FN")).collect::<Vec<_>>().join(" ") }
+fn picture(a: &Computer, data: &Shared) -> String {
+    let files: Vec<String> = fs::read_dir(a.folder()).unwrap().map(|e| e.unwrap()).filter(|e| e.file_name() != ".hewn-sync").map(|e| format!("{}={}", e.file_name().to_string_lossy(), short(&fs::read_to_string(e.path()).unwrap()))).collect();
+    let state: Vec<String> = if a.state().exists() { json(a)["items"].as_object().unwrap().iter().map(|(n, i)| format!("{n}->{} tag {} uid {} seen {} {}", i["file"], i["etag"], i["uid"], i["seen"], &i["sha256"].as_str().unwrap()[..6])).collect() } else { vec![] };
+    let server: Vec<String> = data.lock().unwrap().items.iter().map(|(n, i)| format!("{n}#{}={}", i.0, short(&i.1))).collect();
+    format!("      FILES {files:?}\n      STATE {state:?}\n      SERVER {server:?}")
+}
+
+/// Tags that count for each item (as SOGo's, from memory): after a restored
+/// backup the tag this computer knows stands for somebody else's version,
+/// and an edit here replaces that one, unseen.
+#[test]
+fn r5_a_tag_used_twice_and_an_edit() {
+    let (data, a, _) = start(10);
+    a.sync();
+    let old = data.lock().unwrap().items.clone();
+    a.write("e0.ics", &event("e0", "mine, yesterday"));
+    a.sync(); a.sync();
+    { let mut d = data.lock().unwrap(); d.items = old; d.count = 10; d.log.truncate(10); d.put("e0.ics", &event("e0", "an hour of somebody else's work")); }
+    a.sync();
+    a.write("e0.ics", &event("e0", "mine, today"));
+    println!("{:?}", a.sync());
+    assert!(has(&everywhere(&a, &data), &event("e0", "an hour of somebody else's work")), "overwritten on the server without a copy");
+}
+
+/// On the server Zoe takes the place of Anna, who was edited here.
+#[test]
+fn r5_somebody_else_in_her_place() {
+    let (data, a) = contacts();
+    for n in ["a", "b", "c", "d", "e"] { data.lock().unwrap().put(&format!("{n}.vcf"), &card(Some(n), n)); }
+    a.sync(); a.sync();
+    a.write("a.vcf", &card(Some("a"), "Anna, new number"));
+    data.lock().unwrap().put("a.vcf", &card(Some("z"), "Zoe"));
+    let r = a.sync();
+    println!("{r:?}");
+    for c in &r.conflicts { settle(&a.folder(), &a.state(), c, Settle::Theirs).unwrap(); }
+    a.sync();
+    println!("{:?} {:?}", there(&data), a.files().keys());
+    assert!(everywhere(&a, &data).iter().any(|t| t.contains("UID:a\r")), "Anna is nowhere");
+}
+
+/// Ten exports without a UID copied over ten contacts.
+#[test]
+fn r5_ten_without_uid_over_ten_others() {
+    let (data, a) = contacts();
+    for i in 0..10 { data.lock().unwrap().put(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), &format!("old {i}"))); }
+    a.sync(); a.sync();
+    for i in 0..10 { a.write(&format!("c{i}.vcf"), &card(None, &format!("telephone {i}"))); }
+    let r = a.sync_with(Answer::None);
+    println!("{:?} there {:?}", r, there(&data));
+    assert!(r.is_err(), "ten contacts replaced on the server, unasked");
+}
+
+/// Names on the server that belong to somebody else now, with everything
+/// that can have happened here meanwhile.
+#[test]
+fn r5_names_taken_by_others() {
+    let (data, a) = contacts();
+    for i in 0..12 {
+        data.lock().unwrap().put(&format!("c{i}.vcf"), &card(Some(&format!("u{i}")), &format!("old {i}")));
+    }
+    a.sync();
+    a.sync();
+    a.write("c1.vcf", &card(Some("u1"), "edited"));
+    fs::remove_file(a.file("c2.vcf")).unwrap();
+    {
+        let mut data = data.lock().unwrap();
+        for i in 0..3 {
+            data.put(&format!("c{i}.vcf"), &card(Some(&format!("other {i}")), "other"));
+        }
+        // These two only changed places.
+        data.put("c5.vcf", &card(Some("u6"), "old 6"));
+        data.put("c6.vcf", &card(Some("u5"), "old 5"));
+        // This one moved on, and somebody else has its place.
+        data.put("c7.vcf", &card(Some("other 7"), "other"));
+        data.put("new.vcf", &card(Some("u7"), "old 7"));
+    }
+    let report = a.sync();
+    assert_eq!((report.removed_here.as_slice(), report.sent.as_slice(), report.removed_there.len()), (&["c0.vcf".to_owned()][..], &["c1.vcf".to_owned()][..], 0));
+    assert_eq!((report.received.len(), report.conflicts.len(), report.problems), (4, 0, vec![]));
+    assert_eq!(a.removed(), [card(Some("u0"), "old 0")]);
+    // The name was free again by then.
+    assert_eq!(a.text("c0.vcf"), card(Some("other 0"), "other"));
+    assert_eq!((a.text("c5.vcf"), a.text("c7.vcf")), (card(Some("u5"), "old 5"), card(Some("u7"), "old 7")));
+    let there = on_the_server(&data);
+    assert_eq!((a.files().len(), there.len(), &there["u1"]), (14, 14, &card(Some("u1"), "edited")));
+    assert_eq!(a.sync(), nothing());
+}
+
+/// All names taken by others is a question, which holds over a failed run,
+/// and both answers work.
+#[test]
+fn r5_all_names_taken_by_others() {
+    for restore in [false, true] {
+        let (data, a, _) = start(10);
+        a.sync();
+        a.sync();
+        for i in 0..10 {
+            data.lock().unwrap().put(&format!("e{i}.ics"), &event(&format!("other {i}"), "other"));
+        }
+        let asked = Err(Error::ManyRemovals { side: HERE, removed: 10, total: 10 });
+        assert_eq!(a.sync_with(Answer::None), asked);
+        assert_eq!(a.sync_with(Answer::None), asked, "asked again");
+        assert_eq!((a.files().len(), a.text("e3.ics")), (10, event("e3", "first")));
+        let answer = if restore { Answer::Restore { side: HERE } } else { Answer::Remove { side: HERE } };
+        data.lock().unwrap().requests_left = Some(1);
+        assert!(a.sync_with(answer).is_err());
+        data.lock().unwrap().requests_left = None;
+        a.sync_with(Answer::None).unwrap();
+        let count = if restore { 20 } else { 10 };
+        assert_eq!((a.files().len(), data.lock().unwrap().items.len(), a.removed().len()), (count, count, 20 - count));
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// Also what is removed there may be another version than the known one.
+#[test]
+fn r5_a_tag_used_twice_and_a_removal() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    let tag = data.lock().unwrap().items["e0.ics"].0;
+    data.lock().unwrap().items.insert("e0.ics".into(), (tag, event("e0", "somebody else's")));
+    fs::remove_file(a.file("e0.ics")).unwrap();
+    a.sync();
+    assert_eq!(data.lock().unwrap().items.len(), 9);
+    assert!(everywhere(&a, &data).contains(&event("e0", "somebody else's")));
+}
+
+/// A server that writes everything in its own way gives one more kept
+/// version for each edit, not for each sync.
+#[test]
+fn r5_an_edit_that_is_refused_again_and_again() {
+    let (data, a, _) = start(3);
+    data.lock().unwrap().rewrites = true;
+    a.sync();
+    a.write("e0.ics", &event("e0", "one"));
+    a.sync();
+    let tag = data.lock().unwrap().items["e0.ics"].0;
+    data.lock().unwrap().items.insert("e0.ics".into(), (tag, event("e0", "in its own way")));
+    data.lock().unwrap().dislikes = Some(("e0.ics".into(), 403));
+    a.write("e0.ics", &event("e0", "two"));
+    let before = replaced_files(&a.state()).unwrap().len();
+    for _ in 0..5 {
+        a.sync();
+    }
+    assert_eq!(replaced_files(&a.state()).unwrap().len(), before + 1);
+}
+
+/// A server cannot fill the disk in one sync, nor the memory in one round.
+#[test]
+fn r5_limits_for_a_sync() {
+    let (data, _, address) = start(0);
+    for i in 0..60 {
+        data.lock().unwrap().put(&format!("e{i}.ics"), &event(&format!("e{i}"), &"x".repeat(10_000)));
+    }
+    let a = Computer::with(&address, Options { max_sync: 300_000, ..Options::default() });
+    assert_eq!(a.sync_with(Answer::None), Err(Error::TooLarge));
+    assert!(a.files().len() < 40);
+    // Rounds that are too large come one by one.
+    let b = Computer::with(&address, Options { max_answer: 100_000, ..Options::default() });
+    assert_eq!((b.sync().received.len(), b.sync()), (60, nothing()));
+}
+
+/// After "the server's version" the copy can still be found.
+#[test]
+fn r5_the_copy_not_wanted_is_kept_for_a_while() {
+    let (data, a, _) = start(3);
+    a.sync();
+    a.write("e0.ics", &event("e0", "mine"));
+    data.lock().unwrap().put("e0.ics", &event("e0", "theirs"));
+    let conflicts = a.sync().conflicts;
+    settle(&a.folder(), &a.state(), &conflicts[0], Settle::Theirs).unwrap();
+    assert_eq!((a.copies().len(), a.text("e0.ics")), (0, event("e0", "theirs")));
+    assert!(replaced_files(&a.state()).unwrap().iter().any(|r| r.file == "e0.ics" && fs::read_to_string(&r.copy).unwrap() == event("e0", "mine")));
 }

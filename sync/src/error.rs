@@ -62,6 +62,9 @@ pub enum Error {
     Disk(std::io::ErrorKind),
     /// The state file cannot be read or belongs to another collection.
     State(&'static str),
+    /// The program's log is set to take every byte that is sent (level
+    /// trace for `ureq_proto`), the password too. Nothing was sent.
+    PasswordInLog,
 }
 
 /// Where items would be removed.
@@ -166,6 +169,7 @@ impl fmt::Display for Error {
             Self::FolderTaken => f.write_str("the folder is synced with something else"),
             Self::AlreadyRunning => f.write_str("a sync of this folder is already running"),
             Self::Disk(kind) => write!(f, "reading or writing on this computer failed: {kind}"),
+            Self::PasswordInLog => f.write_str("the program's log would hold the password: switch off level trace for ureq_proto"),
             Self::State(why) => write!(f, "the sync state cannot be used: {why}"),
         }
     }
@@ -199,6 +203,7 @@ impl Error {
             Self::FolderTaken => "folder-taken",
             Self::AlreadyRunning => "already-running",
             Self::Disk(_) => "disk",
+            Self::PasswordInLog => "password-in-log",
             Self::State(_) => "state",
         }
     }

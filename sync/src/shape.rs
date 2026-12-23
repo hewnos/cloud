@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::files::{hash, hex};
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Shape {
     /// Outermost blocks: one in a proper item.
@@ -44,8 +46,11 @@ impl Shape {
                     uid.push_str(more[1..].trim_end_matches('\r'));
                 }
                 // An empty one says nothing: such items are not the same.
-                if !uid.trim().is_empty() {
-                    shape.uids.insert(uid.trim().to_owned());
+                let uid = uid.trim();
+                if !uid.is_empty() {
+                    // They are kept in the state, so a server may not make
+                    // them as long as it likes.
+                    shape.uids.insert(if uid.len() > 255 { format!("sha256 {}", hex(&hash(uid.as_bytes()))) } else { uid.to_owned() });
                 }
             }
         }
@@ -85,6 +90,8 @@ mod tests {
         let folded = calendar("begin:vevent\r\nUID;X=1:lo\r\n ng\r\nend:VEVENT\r\n");
         assert!(folded.whole && folded.uid() == Some("long"));
         assert_eq!(calendar(&event(" ")).uid(), None);
+        let long = |end: &str| calendar(&event(&("x".repeat(1000) + end))).uid().unwrap().to_owned();
+        assert!(long("a").len() < 100 && long("a") != long("b"));
         let cards = "BEGIN:VCARD\nUID:a\nEND:VCARD\nBEGIN:VCARD\nUID:b\nEND:VCARD\n";
         assert!(Shape::of(cards.as_bytes(), "VCARD").whole && !Shape::of(cards.as_bytes(), "VCARD").is_single());
     }

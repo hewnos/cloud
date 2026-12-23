@@ -31,11 +31,11 @@ The state (sync token, tags, a hash of each file, and what was decided about it)
 What goes where:
 
 - A change on one side goes to the other. A change wins over a removal.
-- An item is known by its UID as well as by its name. A renamed file stays the same item, also when files exchange their names. A server may give items names of its own, or new names later. Two different items with one file name stay two. Another item saved over a file removes the item that was there, and counts as a removal.
+- An item is known by its UID as well as by its name. A renamed file stays the same item, also when files exchange their names. A server may give items names of its own, or new names later. Two different items with one file name stay two. Another item saved over a file removes the item that was there, and counts as a removal. The same goes for the server: when a name there belongs to another UID now, the item that had it counts as removed.
 - Changed on both sides: the folder gets the server's version, and this computer's is kept as a copy until `settle` is called (this one, the server's, or both).
 - A removal on the server moves the file here to a folder beside the state, where it stays for thirty days (`removed_files`, `put_back`).
-- Every version that a sync replaces here is kept for thirty days too (`replaced_files`). Nothing is deleted because the server is thought to have it: a server can be restored from a backup and lose it again.
-- An item counts as saved only when the server was seen to have it. Until then it is never removed here. An item the server says it takes and never has is sent five times, then once a day (without a UID, five times only).
+- Every version that a sync replaces here is kept for thirty days too (`replaced_files`), and so is a conflict's copy after `Settle::Theirs`. Nothing is deleted because the server is thought to have it: a server can be restored from a backup and lose it again. There is a limit: of each file the ten latest versions that came from the server, and ten thousand files or one gigabyte in all. The server's versions go first, those written here next, removed files last; `Status::copies_dropped` says when that last happened.
+- An item counts as saved only when the server was seen to have it. Until then it is never removed here. An item the server says it takes and never has is sent five times, then once a month (without a UID, five times only).
 
 What needs an answer first; until then nothing is done:
 
@@ -63,13 +63,14 @@ Not there yet: files and photos, making or renaming calendars, and a push from t
 - Nextcloud and Radicale refuse a second item with the same UID (409).
 - Nextcloud takes a file with several contacts as one item; Radicale refuses it (400). This library does not send one.
 - Radicale changes the order of lines when it saves.
-- A server whose tags only count can use a tag again after it was restored from a backup, for other contents. This library does not notice that; the next change of the item puts it right.
+- A server whose tags only count can use a tag again after it was restored from a backup, for other contents. This library sees that only when the item is changed or removed here: then the server's version is read first and goes to `replaced_files`. Until that, or a change there, the two sides differ.
 
 ## For programs that use it
 
 - Show each question. While one is open, nothing is synced.
 - Read `conflicts`, not only the report: after an error there is no report.
 - `AlreadyRunning`: try again a little later.
+- `PasswordInLog`: at log level trace, `ureq_proto` writes every byte that is sent, the password too. The library then sends nothing. Leave `ureq_proto` out of the program's trace log.
 - One state path for each collection, outside the folder, and never used again for another.
 - Call `stop_syncing` when an account is removed; do not just delete the state. Without `keep_files` it also removes the folder itself when nothing is left in it.
 - Show `replaced_files` too, as earlier versions and not as a warning: most are simply out of date. After a server was restored from a backup, an edit made here may be only there.
