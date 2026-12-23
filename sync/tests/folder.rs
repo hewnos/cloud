@@ -85,6 +85,8 @@ struct Data {
     churn: bool,
     /// Runs before the next list is made.
     hook: Option<Box<dyn FnOnce() + Send>>,
+    /// After so many requests for single items, so many fail (500).
+    fails: Option<(u32, u32)>,
 }
 
 impl Data {
@@ -212,7 +214,8 @@ fn one(stream: TcpStream, data: &mut Data) {
             let names: Vec<String> = body.split("<d:href>/cal/").skip(1).map(|p| decode(p.split('<').next().unwrap())).collect();
             let spoiled = data.poison.as_ref().is_some_and(|p| names.contains(p)) || data.poisons.iter().any(|p| names.contains(p));
             let names = names.into_iter();
-            if spoiled && (!data.poison_contents || body.contains("-data/>")) || data.no_items { (500, String::new(), String::new()) } else { list(names.filter(|n| !data.omits.contains(n)).filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
+            let failing = match data.fails { Some((0, 0)) | None => { data.fails = None; false } Some((0, n)) => { data.fails = Some((0, n - 1)); true } Some((skip, n)) => { data.fails = Some((skip - 1, n)); false } };
+            if failing || spoiled && (!data.poison_contents || body.contains("-data/>")) || data.no_items { (500, String::new(), String::new()) } else { list(names.filter(|n| !data.omits.contains(n)).filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
         }
         "PROPFIND" => {
             let mut all: String = data.items.iter().take(data.list_only.unwrap_or(usize::MAX)).map(|(n, i)| entry(n, i.0, None)).collect();
@@ -3386,6 +3389,8 @@ fn r5_nothing_is_lost_at_random() {
                                 for o in [Some(old), over].into_iter().flatten() { if !now.contains(&o) { live.lock().unwrap().remove(&o); } }
                             })));
                         }
+                        // The server fails for a while, and is well again within the run.
+                        if std::env::var_os("R10_FAILS").is_some() && next(2) == 0 { let f = (next(5) as u32, 8 + next(20) as u32); log.push(format!("   fails {f:?}")); data.lock().unwrap().fails = Some(f); }
                         if kills && next(3) == 0 {
                             let (call, n, exchange) = (["rename", "renameat2", "unlink", "mkdir", "connect", "pwrite64"][next(6)], 1 + next(14), next(3) > 0);
                             // SAFETY of a test: read by the child only.
@@ -4367,7 +4372,13 @@ fn r7_sent_unnoticed_and_moved_over_another() {
 
 fn all_there(data: &Shared) -> usize { data.lock().unwrap().items.len() }
 fn days_pass(a: &Computer, days: u64) {
-    a.change_state(|state| for since in state["unread"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) { *since = (since.as_u64().unwrap() - days * 86_400).into(); });
+    a.change_state(|state| {
+        for what in ["unread", "waits"] {
+            for since in state[what].as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+                *since = (since.as_u64().unwrap() - days * 86_400).into();
+            }
+        }
+    });
 }
 
 /// The server gives a known item another UID and changes nothing else, while
@@ -4570,7 +4581,7 @@ fn r8_at_random() {
                             let died = r5_killed(&a, &address, call, n, exchange); log.push(format!("   killed at {call} {n} exchange {exchange}: {died}"));
                         } else { let r = a.try_sync(true); log.push(format!("   {r:?}")); }
                         syncs += 1;
-                        let mut d = data.lock().unwrap(); d.requests_left = None; d.lose_in = None;
+                        let mut d = data.lock().unwrap(); d.requests_left = None; d.lose_in = None; d.fails = None;
                     }
                 }
                 if what < 18 {
@@ -5206,4 +5217,192 @@ fn r9_ten_failures_far_apart() {
         let changed = a.files().values().filter(|text| text.contains("second")).count();
         assert_eq!((a.files().len(), changed), if missing { (11, 0) } else { (150, 139) });
     }
+}
+
+/// The author's missing test: a run gives up while it looks who is who, and
+/// the server is well again before the contents are fetched.
+#[test]
+fn r10_well_again_between_looking_and_receiving() {
+    for one_uid in [false, true] {
+        let (data, a, _) = start(30);
+        a.sync(); a.sync();
+        {
+            let mut d = data.lock().unwrap();
+            (d.one_uid, d.poison_contents) = (one_uid, true);
+            for i in 0..12 { let n = format!("b{i}.ics"); d.put(&n, &event(&format!("b{i}"), "first")); d.poisons.push(n); }
+            let t = d.items["e5.ics"].1.clone(); d.delete("e5.ics"); d.put("z5.ics", &t); d.poisons.push("z5.ics".into());
+            // The list, one look, fifty at once, ten one by one.
+            d.quicker = Some((13, |d| d.poisons.clear()));
+        }
+        a.write("e5.ics", &event("e5", "mine"));
+        println!("{:?}", a.sync_with(Answer::None));
+        assert!(data.lock().unwrap().quicker.is_none() && data.lock().unwrap().poisons.is_empty());
+        for _ in 0..3 { println!("{:?}", a.sync_with(Answer::None)); }
+        println!("{:?}", there(&data));
+        assert_eq!((a.files().len(), with_uid(&data, "e5"), mine_there(&data), a.status().last_error), (42, 1, 1, None), "one_uid {one_uid}");
+        assert_eq!(a.sync(), nothing());
+    }
+}
+
+/// The second look (`give_back`) reads what the first did not come to. The
+/// file belongs to it, and it is not fetched: is the file sent once more?
+#[test]
+fn r10_well_again_between_two_looks() {
+    let mut bad = Vec::new();
+    for one_uid in [false, true] {
+        let (data, a) = contacts();
+        for i in 0..20 { data.lock().unwrap().put(&format!("e{i}.vcf"), &card(None, &format!("e{i}"))); }
+        a.sync(); a.sync();
+        a.write("new.vcf", &card(Some("new"), "New"));
+        data.lock().unwrap().lose_answer = Some("new.vcf".into());
+        assert!(a.sync_with(Answer::None).is_err());
+        fs::rename(a.file("new.vcf"), a.file("e1.vcf")).unwrap();
+        {
+            let mut d = data.lock().unwrap();
+            (d.one_uid, d.poison_contents) = (one_uid, true);
+            for i in 0..12 { let n = format!("b{i}.vcf"); d.put(&n, &card(None, &format!("b{i}"))); d.poisons.push(n); }
+            d.poisons.push("new.vcf".into());
+            d.delete("e9.vcf");
+            d.quicker = Some((13, |d| d.poisons.clear()));
+        }
+        for _ in 0..4 { println!("one_uid {one_uid}: {:?}", a.sync_with(Answer::None)); }
+        let n = with_uid(&data, "new");
+        let here = a.files().values().filter(|t| t.contains("New")).count();
+        println!("{:?}", there(&data));
+        if (n, here, a.copies().len()) != (1, 1, 0) { bad.push(format!("one_uid {one_uid}: {n} there, {here} here, copies {}, {:?}", a.copies().len(), a.status())); }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The name of an edited item is another's now, and its own new name was not
+/// asked for.
+#[test]
+fn r10_lost_name_and_not_asked() {
+    let mut bad = Vec::new();
+    for one_uid in [false, true] {
+        let (data, a, _) = start(30);
+        a.sync(); a.sync();
+        {
+            let mut d = data.lock().unwrap();
+            (d.one_uid, d.poison_contents) = (one_uid, true);
+            for i in 0..12 { let n = format!("b{i}.ics"); d.put(&n, &event(&format!("b{i}"), "first")); d.poisons.push(n); }
+            let t = d.items["e5.ics"].1.clone(); d.put("e5.ics", &event("other", "somebody else")); d.put("z5.ics", &t);
+        }
+        a.write("e5.ics", &event("e5", "mine"));
+        println!("{:?}", a.sync_with(Answer::None));
+        data.lock().unwrap().poisons.clear();
+        for _ in 0..4 { println!("{:?}", a.sync_with(Answer::None)); }
+        println!("{:?}", there(&data));
+        assert!(has(&everywhere(&a, &data), &event("e5", "mine")));
+        if (with_uid(&data, "e5"), mine_there(&data), a.copies().len()) != (1, 1, 0) { bad.push(format!("one_uid {one_uid}: {} there with the UID, edit there {}, conflicts {}, error {:?}", with_uid(&data, "e5"), mine_there(&data), a.copies().len(), a.status().last_error)); }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+
+/// The same with forty that fail, so that the new name is not even asked for
+/// at the next run: chance decides, so it is tried some times.
+#[test]
+fn r10_not_asked_twice() {
+    let mut bad = Vec::new();
+    for round in 0..number_of_rounds() {
+        let (data, a, _) = start(30);
+        a.sync(); a.sync();
+        {
+            let mut d = data.lock().unwrap();
+            d.poison_contents = true;
+            for i in 0..40 { let n = format!("b{i}.ics"); d.put(&n, &event(&format!("b{i}"), "first")); d.poisons.push(n); }
+            let t = d.items["e5.ics"].1.clone(); d.delete("e5.ics"); d.put("z5.ics", &t);
+        }
+        a.write("e5.ics", &event("e5", "mine"));
+        assert!(a.sync_with(Answer::None).is_err() && with_uid(&data, "e5") == 1);
+        { let mut d = data.lock().unwrap(); d.poison_contents = false; d.poisons.push("z5.ics".into()); }
+        let r = a.sync_with(Answer::None);
+        assert!(has(&everywhere(&a, &data), &event("e5", "mine")));
+        if with_uid(&data, "e5") != 1 { bad.push((round, r.map(|r| r.sent))); }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+    assert!(bad.is_empty(), "the edit waited one run and was sent the next, beside the item it belongs to: {bad:?}");
+}
+
+fn number_of_rounds() -> u32 { std::env::var("R10_ROUNDS").map_or(12, |n| n.parse().unwrap()) }
+
+/// All items have new names on the server, twelve new ones fail, and the
+/// person answers the question with "put them back".
+#[test]
+fn r10_all_renamed_and_put_back() {
+    let (data, a, _) = start(8);
+    a.sync(); a.sync();
+    {
+        let mut d = data.lock().unwrap();
+        d.poison_contents = true;
+        for i in 0..12 { let n = format!("b{i}.ics"); d.put(&n, &event(&format!("b{i}"), "first")); d.poisons.push(n); }
+        for i in 0..8 { let t = d.items[&format!("e{i}.ics")].1.clone(); d.delete(&format!("e{i}.ics")); d.put(&format!("z{i}.ics"), &t); }
+    }
+    let mut last = String::new();
+    for i in 0..30 {
+        let r = match a.sync_with(Answer::None) { Err(Error::ManyRemovals { side, removed, .. }) => { println!("{i}: asked about {removed}"); a.sync_with(Answer::Restore { side }) } other => other };
+        last = format!("{:?}", r.map(|r| (r.sent, r.removed_here, r.problems.len())));
+        println!("{i}: {last}, files {}, there {}", a.files().len(), all_there(&data));
+        assert_eq!(all_there(&data), 20, "doubled on the server");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if a.files().len() == 8 && i > 20 { break; }
+    }
+    data.lock().unwrap().poisons.clear();
+    for _ in 0..3 { let _ = a.sync_with(Answer::None); }
+    assert_eq!((a.files().len(), all_there(&data), a.sync()), (20, 20, nothing()), "{last}");
+}
+
+/// As `r9_sent_unnoticed_moved_over_behind_ten_broken_ones`, but the broken
+/// ones are new at the same moment and stay so for one run: neither look
+/// comes to the item.
+#[test]
+fn r10_moved_over_and_not_asked() {
+    let (data, a) = contacts();
+    for i in 0..20 { data.lock().unwrap().put(&format!("e{i}.vcf"), &card(None, &format!("e{i}"))); }
+    a.sync(); a.sync();
+    a.write("new.vcf", &card(Some("new"), "New"));
+    data.lock().unwrap().lose_answer = Some("new.vcf".into());
+    assert!(a.sync_with(Answer::None).is_err());
+    fs::rename(a.file("new.vcf"), a.file("e1.vcf")).unwrap();
+    { let mut d = data.lock().unwrap(); d.poison_contents = true; for i in 0..12 { let n = format!("b{i}.vcf"); d.put(&n, &card(None, &format!("b{i}"))); d.poisons.push(n); } }
+    println!("{:?}", a.sync_with(Answer::None));
+    data.lock().unwrap().poisons.clear();
+    for _ in 0..3 { println!("{:?}", a.sync_with(Answer::None)); }
+    println!("{:?}", there(&data));
+    assert_eq!((with_uid(&data, "new"), a.files().values().filter(|t| t.contains("New")).count()), (1, 1));
+}
+
+/// Twelve items the server never gives out, and one that is edited here and
+/// removed there. It may be one of the twelve, so it waits, but not for ever.
+#[test]
+fn r10_waits_for_a_week() {
+    let (data, a, _) = start(30);
+    a.sync();
+    a.sync();
+    {
+        let mut d = data.lock().unwrap();
+        d.poison_contents = true;
+        for i in 0..12 {
+            let name = format!("b{i}.ics");
+            d.put(&name, &event(&format!("b{i}"), "first"));
+            d.poisons.push(name);
+        }
+        d.delete("e5.ics");
+    }
+    a.write("e5.ics", &event("e5", "mine"));
+    for day in 0..7 {
+        assert!(a.sync_with(Answer::None).is_err());
+        assert_eq!(mine_there(&data), 0, "day {day}");
+        assert!(a.status().problems.iter().any(|p| p.file == "e5.ics"));
+        days_pass(&a, 1);
+    }
+    let _ = a.sync_with(Answer::None);
+    assert_eq!((mine_there(&data), a.text("e5.ics")), (1, event("e5", "mine")));
+    // The next one waits from its own day on.
+    let _ = a.sync_with(Answer::None);
+    data.lock().unwrap().delete("e5.ics");
+    a.write("e5.ics", &event("e5", "mine, again"));
+    let _ = a.sync_with(Answer::None);
+    assert_eq!(mine_there(&data), 0);
 }
