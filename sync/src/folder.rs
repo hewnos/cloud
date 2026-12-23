@@ -110,7 +110,9 @@ pub struct Status {
     /// Items the last sync left out, a hundred at most.
     pub problems: Vec<StoredProblem>,
     /// When kept versions last went before their thirty days were over,
-    /// because there were too many: ten thousand files, or one gigabyte.
+    /// because there were too many: of the removed or of the replaced ones
+    /// five thousand files, or half a gigabyte. What was removed within a day
+    /// does not count.
     pub copies_dropped: Option<SystemTime>,
 }
 
@@ -859,8 +861,7 @@ impl Run<'_> {
         for (name, _, _) in lost {
             self.remove_here(&name)?;
         }
-        // Those that failed before come last.
-        fetch.sort_by_key(|name| self.state.left.contains(name));
+        fetch.sort_by_cached_key(|name| turn(self.state.left.contains(name), name));
         self.receive(&fetch)?;
 
         let mut again = Vec::new();
@@ -871,9 +872,7 @@ impl Run<'_> {
         let removals = rest.split_off(removals);
         if !self.collection.read_only {
             let mut over: Vec<String> = rest.iter().chain(&removals).filter(|(_, there, here)| *there == There::Same && *here != Here::Same).map(|(name, _, _)| name.clone()).collect();
-            // Those that failed before come last, or they would keep the
-            // others from their turn each time.
-            over.sort_by_key(|name| self.state.unread.contains_key(name));
+            over.sort_by_cached_key(|name| turn(self.state.unread.contains_key(name), name));
             self.look_at_theirs(&over)?;
         }
         for (name, there, here) in rest {
@@ -1166,9 +1165,16 @@ impl Run<'_> {
         let known: Vec<String> = items.keys().filter(changed).cloned().collect();
         // Not somebody else's: the server gave it another UID or took it
         // away. Or it took it away while an edit waits here; then `keep`
-        // makes a conflict of the two, and there is still one item.
+        // makes a conflict of the two, and there is still one item. But a UID
+        // that another known item has shows whose it is: two items may differ
+        // in nothing else.
+        let owned: HashSet<String> = items.values().filter_map(|known| known.uid.clone()).collect();
         let stays = |place: &Place, known: &Known, item: &Peek| match place.look(&known.file) {
-            Ok(Look::File { hash, data }) => item.uid.is_none() && hash != known.hash || data.zip(item.data.as_ref()).is_some_and(|(ours, theirs)| same_but_uid(&ours, theirs)),
+            _ if item.uid.as_ref().is_some_and(|uid| owned.contains(uid)) => false,
+            Ok(Look::File { hash: now, data }) => {
+                item.uid.is_none() && now != known.hash
+                    || data.zip(item.data.as_ref()).is_some_and(|(ours, theirs)| same_but_uid(&ours, theirs) || known.uid.as_ref().is_some_and(|uid| hash(&with_uid(theirs, uid)) == known.hash))
+            }
             _ => false,
         };
         let mut new = Vec::new();
@@ -1353,11 +1359,12 @@ impl Run<'_> {
         // copies in its trash. But when something is missing they may be its
         // new names.
         let strange: Vec<String> = named.iter().filter(|name| !known.contains_key(name) && !listed.contains_key(*name)).cloned().collect();
-        let (mut alive, mut unsure) = self.alive(look.iter().cloned().collect())?;
+        let Alive { found: mut alive, mut unsure, mut gave_up } = self.alive(look.iter().cloned().collect())?;
         if alive.len() + unsure.len() < look.len() && !strange.is_empty() {
             let more = self.alive(strange)?;
-            alive.extend(more.0);
-            unsure.extend(more.1);
+            alive.extend(more.found);
+            unsure.extend(more.unsure);
+            gave_up = gave_up.or(more.gave_up);
         }
         for name in &unsure {
             look.remove(name);
@@ -1379,17 +1386,21 @@ impl Run<'_> {
                 }
             }
         }
+        // Some were not even asked for. That is no success.
+        self.trouble = gave_up;
         Ok(Listing { there, token, skipped, named, doubted, unsure, whole })
     }
 
     /// Which of these the server has, and for which it cannot say.
-    #[allow(clippy::type_complexity)]
-    fn alive(&self, names: Vec<String>) -> Result<(Vec<(String, Option<String>)>, Vec<String>)> {
-        let (mut alive, mut unsure) = (Vec::new(), Vec::new());
-        let mut failures = 0;
+    fn alive(&self, mut names: Vec<String>) -> Result<Alive> {
+        names.sort_by_cached_key(|name| turn(self.state.left.contains(name), name));
+        let mut result = Alive::default();
+        let Alive { found: alive, unsure, gave_up } = &mut result;
+        let (mut failures, mut last) = (0, None);
         for part in names.chunks(SAVE_EVERY) {
             if failures >= FAILURES {
                 unsure.extend(part.iter().cloned());
+                *gave_up = last.clone();
                 continue;
             }
             match self.client.still_there(self.collection, part) {
@@ -1400,6 +1411,7 @@ impl Run<'_> {
                         // Not about the items any more.
                         if failures >= FAILURES {
                             unsure.push(name.clone());
+                            *gave_up = last.clone();
                             continue;
                         }
                         match self.client.still_there(self.collection, std::slice::from_ref(name)) {
@@ -1410,6 +1422,7 @@ impl Run<'_> {
                             Err(e) if about_one_item(&e) => {
                                 unsure.push(name.clone());
                                 failures += 1;
+                                last = Some(e);
                             }
                             Err(e) => return Err(e),
                         }
@@ -1417,7 +1430,7 @@ impl Run<'_> {
                 }
             }
         }
-        Ok((alive, unsure))
+        Ok(result)
     }
 
     /// Stops before an unusual share of the
@@ -1962,6 +1975,24 @@ fn server_names(file: &str, extension: &str, uid: Option<&str>, contents: &Hash)
 /// is from a clock that was wrong.
 fn within(time: u64, length: u64) -> bool {
     seconds().checked_sub(time).is_some_and(|age| age <= length)
+}
+
+/// Sorts items by their turn: those that failed before come last, and among
+/// them in another order each second. After ten failures in a row a run gives
+/// up, and the same ten would keep all others from their turn each time.
+fn turn(failed: bool, name: &str) -> Option<Hash> {
+    failed.then(|| hash(format!("{} {name}", seconds()).as_bytes()))
+}
+
+/// What the server said about names that were missing somewhere.
+#[derive(Default)]
+struct Alive {
+    /// With their tags.
+    found: Vec<(String, Option<String>)>,
+    /// It cannot say.
+    unsure: Vec<String>,
+    /// Why not all were asked for.
+    gave_up: Option<Error>,
 }
 
 /// Items `peek` could not bring.
