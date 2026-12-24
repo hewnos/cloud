@@ -62,5 +62,5 @@ Nextcloud 34:
   - [x] Two computers at random against real Nextcloud and a plain WebDAV server (Apache).
   - [x] What the README says about files.
   - [x] An independent review: four readings on 2026-12-23, the last one "yes".
-  - [ ] The long runs on the newest version: random with kills, every step cut off, real servers.
+  - [x] The long runs on the newest version (d12ddbd, on 2026-12-24): 400 random runs with kills and 800 without, every step cut off, every call to the disk failing once, Nextcloud, Apache.
   - [ ] A real FAT or exFAT disk.
