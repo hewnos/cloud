@@ -1,6 +1,8 @@
 # hewn-sync
 
-A Rust library that keeps calendars, contacts and folders of files in step with a server people already have, such as Nextcloud, through the open standards CalDAV, CardDAV and WebDAV. In development. Hewn OS uses it; other programs may too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
+A Rust library that keeps calendars, contacts and folders of files in step with a server people already have, such as Nextcloud, through the open standards CalDAV, CardDAV and WebDAV. It is made for Hewn OS; other programs may use it too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
+
+**In development.** No released program uses it yet, and the interface can still change. It is tested against Nextcloud, Radicale and a plain WebDAV server (Apache). Folders of files were not tried yet on a real FAT or exFAT disk, such as most USB sticks. Keep a backup of what you try it with.
 
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
