@@ -99,7 +99,7 @@ Good to know:
 - Nextcloud takes a file with several contacts as one item; Radicale refuses it (400). This library does not send one.
 - Radicale changes the order of lines when it saves.
 - Items should keep their UID. Most servers see to that; this library makes the best of one that does not, but an item can be there twice, never lost: when a server changes or drops UIDs and the item is edited, here or elsewhere, or a conflict about it is settled with `Settle::Mine`, or a new item was sent and the answer was lost. Several edits elsewhere within a day can also bring the question about many removals; "put them back" then doubles them.
-- A contact without a UID cannot always be told from a new one. It can be there twice when it was sent, the answer was lost and the file was renamed before the next sync, or when a file was moved over another one while the first was edited elsewhere. The same can happen with a UID when the server gave an item another name and fails when asked for it just then.
+- A contact without a UID cannot always be told from a new one. It can be there twice when it was sent, the answer was lost and the file was renamed before the next sync. The same can happen with a UID when the server gave an item another name and fails when asked for it just then.
 - A server whose tags only count can use a tag again after it was restored from a backup, for other contents. This library sees that only when the item is changed or removed here: then the server's version is read first and goes to `replaced_files`. Until that, or a change there, the two sides differ.
 
 ## For programs that use it

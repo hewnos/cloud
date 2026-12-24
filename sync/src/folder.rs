@@ -1205,13 +1205,19 @@ impl Run<'_> {
     /// cancellation to others. A file that holds another UID by now is not
     /// the item's any more, nor is one that has none while the item has one:
     /// that is another contact, saved over the first. An item without a UID
-    /// keeps a file that has one now only if that is nobody else's. So files may be renamed in a chain, exchanged, or
-    /// moved over one another.
+    /// keeps a file that has one now only if that is nobody else's, and one with
+    /// other contents only if they are not those of an item that has lost its
+    /// file. So files may be renamed in a chain, exchanged, or moved over one
+    /// another.
     fn pair_files(&mut self, files: &Files) {
+        // Items without a UID whose own file is gone or has something else
+        // now. A file with just their contents is theirs, moved over another.
+        let holds = |known: &Known| matches!(files.get(&known.file), Some(Ok(content)) if content.hash == known.hash);
+        let moved: HashSet<Hash> = self.state.items.values().filter(|known| known.uid.is_none() && !holds(known)).map(|known| known.hash).collect();
         let at_home = |known: &Known| match files.get(&known.file) {
             None => false,
             Some(Err(_)) => true,
-            Some(Ok(content)) => content.hash == known.hash || !content.whole || content.uids.len() > 1 || content.uid() == known.uid.as_deref(),
+            Some(Ok(content)) => holds(known) || !content.whole || content.uids.len() > 1 || content.uid() == known.uid.as_deref() && !(content.uid().is_none() && moved.contains(&content.hash)),
         };
         let perhaps = |known: &Known| known.uid.is_none() && files.contains_key(&known.file);
         let (home, away): (Vec<_>, Vec<_>) = self.state.items.iter().partition(|(_, known)| at_home(known));

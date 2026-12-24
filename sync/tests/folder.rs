@@ -5695,9 +5695,9 @@ fn r14_a_question_does_not_count() {
     assert_eq!(looked(&a), before + 86_400);
 }
 
-/// A contact without a UID was moved over another one that changed on the
-/// server, and somebody puts it back there: so it has a file of its own again, and there is
-/// a conflict about the other. "Mine" does not bring a second one of it.
+/// A contact without a UID is edited on both sides. The person also saves
+/// the edit under another name, and then settles the conflict with "mine":
+/// there is one of it, and the other version stays.
 #[test]
 fn r18_mine_is_there_already() {
     for other_gone in [false, true] {
@@ -5707,12 +5707,12 @@ fn r18_mine_is_there_already() {
         }
         a.sync();
         a.sync();
-        fs::rename(a.file("b.vcf"), a.file("a.vcf")).unwrap();
+        a.write("a.vcf", &card(None, "mine"));
         data.lock().unwrap().put("a.vcf", &card(None, "a, edited there"));
         let conflict = a.sync().conflicts.remove(0);
-        data.lock().unwrap().put("b.vcf", &card(None, "b"));
+        a.write("z.vcf", &card(None, "mine"));
         a.sync();
-        assert_eq!((a.files().len(), fs::read_to_string(&conflict.copy).unwrap()), (2, card(None, "b")));
+        assert_eq!(a.files().len(), 3);
         if other_gone {
             fs::rename(a.file("a.vcf"), a.file("c.vcf")).unwrap();
         }
@@ -5721,9 +5721,75 @@ fn r18_mine_is_there_already() {
         (0..2).for_each(|_| drop(a.sync()));
         let mut there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
         there.sort();
-        assert_eq!(there, [card(None, "a, edited there"), card(None, "b")], "other gone {other_gone}");
-        assert_eq!((a.files().len(), a.sync()), (2, nothing()));
+        assert_eq!(there, [card(None, "a, edited there"), card(None, "b"), card(None, "mine")], "other gone {other_gone}");
+        assert_eq!((a.files().len(), a.sync()), (3, nothing()));
         // The copy is not lost either.
-        assert!(replaced_files(&a.state()).unwrap().iter().any(|r| fs::read_to_string(&r.copy).unwrap() == card(None, "b")));
+        assert!(replaced_files(&a.state()).unwrap().iter().any(|r| fs::read_to_string(&r.copy).unwrap() == card(None, "mine")));
     }
+}
+
+/// A file moved over another, neither with a UID, while the phone edits the
+/// moved one.
+#[test]
+fn r8_moved_over_another_and_edited_there_without_uids() {
+    for with in [true, false] {
+        let (data, a) = contacts();
+        for name in ["a", "b", "c", "d", "e", "f"] { data.lock().unwrap().put(&format!("{name}.vcf"), &card(with.then_some(name), name)); }
+        a.sync(); a.sync();
+        fs::rename(a.file("b.vcf"), a.file("a.vcf")).unwrap();
+        data.lock().unwrap().put("b.vcf", &card(with.then_some("b"), "b, with a new number"));
+        println!("uids {with}: {:?}", a.sync()); a.sync();
+        println!("   {:?}", there(&data));
+        let n = data.lock().unwrap().items.values().filter(|i| i.1.contains("FN:b")).count();
+        assert_eq!(n, 1, "doubled (uids {with})");
+    }
+}
+
+/// A contact without a UID is moved over another one. That one is gone then,
+/// and the moved one is there once: also when the question is answered with
+/// "put them back", which brings the other one.
+#[test]
+fn r19_moved_over_another_and_put_back() {
+    for restore in [false, true] {
+        let (data, a) = contacts();
+        for name in ["a", "b", "c", "d"] {
+            data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+        }
+        a.sync();
+        a.sync();
+        fs::rename(a.file("b.vcf"), a.file("a.vcf")).unwrap();
+        ["c.vcf", "d.vcf"].iter().for_each(|name| fs::remove_file(a.file(name)).unwrap());
+        let Err(Error::ManyRemovals { side, removed: 3, .. }) = a.sync_with(Answer::None) else { panic!("no question") };
+        a.sync_with(if restore { Answer::Restore { side } } else { Answer::Remove { side } }).unwrap();
+        a.sync();
+        assert_eq!(a.sync(), nothing());
+        let mut there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+        there.sort();
+        let all = ["a", "b", "c", "d"].map(|name| card(None, name));
+        assert_eq!(there, if restore { all.to_vec() } else { vec![all[1].clone()] });
+        assert_eq!((a.files().len(), a.text("a.vcf")), (there.len(), card(None, "b")));
+    }
+}
+
+/// Two contacts without a UID change their files, one is copied over a third,
+/// and one is just edited: each stays what it is.
+#[test]
+fn r19_exchanged_copied_and_edited_without_uids() {
+    let (data, a) = contacts();
+    for name in ["a", "b", "c", "d", "e"] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+    }
+    a.sync();
+    a.sync();
+    a.write("a.vcf", &card(None, "b"));
+    a.write("b.vcf", &card(None, "a"));
+    a.write("c.vcf", &card(None, "d"));
+    a.write("e.vcf", &card(None, "e, edited"));
+    let report = a.sync();
+    assert_eq!((report.removed_there, report.conflicts, report.received), (vec![], vec![], vec![]));
+    a.sync();
+    assert_eq!(a.sync(), nothing());
+    let there: BTreeMap<String, String> = data.lock().unwrap().items.iter().map(|(n, i)| (n.clone(), i.1.clone())).collect();
+    let want = [("a.vcf", "a"), ("b.vcf", "b"), ("c.vcf", "d"), ("d.vcf", "d"), ("e.vcf", "e, edited")];
+    assert_eq!(there, want.iter().map(|(n, t)| ((*n).to_owned(), card(None, t))).collect());
 }
