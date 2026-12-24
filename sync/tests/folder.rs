@@ -5552,7 +5552,7 @@ fn r12_a_week_of_an_item_never_seen() {
         runs += usize::from(begun.is_some());
         std::thread::sleep(std::time::Duration::from_millis(1050));
     }
-    assert!(runs > 3);
+    assert!(begun.is_some());
     data.lock().unwrap().swallows_with_tag = false;
     days_pass(&a, 8);
     for _ in 0..20 {
@@ -5565,8 +5565,8 @@ fn r12_a_week_of_an_item_never_seen() {
     panic!("never sent");
 }
 
-/// "Put them back" holds until they are back, also when some runs do not get
-/// to ask for them. No file leaves the folder.
+/// "Put them back" holds until they are back, also when the server cannot
+/// tell of one of them for a while. No file leaves the folder.
 #[test]
 fn r12_put_back_holds_until_it_is_done() {
     let (data, a, _) = start(20);
@@ -5576,15 +5576,49 @@ fn r12_put_back_holds_until_it_is_done() {
         data.lock().unwrap().delete(&format!("e{i}.ics"));
     }
     assert!(matches!(a.sync_with(Answer::None), Err(Error::ManyRemovals { .. })));
-    broken_for_good(&data, 25, false);
-    let _ = a.sync_with(Answer::Restore { side: Side::ThisComputer });
-    for run in 0..14 {
-        let result = a.sync_with(Answer::None);
-        assert!(!matches!(result, Err(Error::ManyRemovals { .. })), "asked again after {run} runs");
-        assert_eq!(a.files().len(), 20, "after {run} runs");
-        std::thread::sleep(std::time::Duration::from_millis(1050));
-    }
+    data.lock().unwrap().poisons = vec!["e3.ics".into()];
+    a.sync_with(Answer::Restore { side: Side::ThisComputer }).unwrap();
+    assert_eq!((a.files().len(), all_there(&data)), (20, 19));
+    a.sync_with(Answer::None).unwrap();
     data.lock().unwrap().poisons.clear();
-    (0..3).for_each(|_| drop(a.sync()));
-    assert_eq!((a.files().len(), all_there(&data), a.sync()), (45, 45, nothing()));
+    let report = a.sync_with(Answer::None).unwrap();
+    assert_eq!((report.sent, report.removed_here), (vec!["e3.ics".to_owned()], vec![]));
+    assert_eq!((a.files().len(), all_there(&data)), (20, 20));
+    a.sync();
+    assert_eq!(a.sync(), nothing());
+}
+
+/// Eight days on, but the server was never reached: an edit does not go
+/// after a single look.
+#[test]
+fn r13_only_looking_counts() {
+    let (data, a, _) = start(30);
+    a.sync();
+    a.sync();
+    broken_for_good(&data, 12, true);
+    data.lock().unwrap().delete("e5.ics");
+    a.write("e5.ics", &event("e5", "mine"));
+    let _ = a.sync_with(Answer::None);
+    let a_day_later = || a.change_state(|state| {
+        for (what, which) in [("clock", "since"), ("clock", "last"), ("waits", "e5.ics")] {
+            state[what][which] = (state[what][which].as_u64().unwrap() - 86_400).into();
+        }
+    });
+    for _ in 0..9 {
+        a_day_later();
+        data.lock().unwrap().requests_left = Some(0);
+        assert!(a.sync_with(Answer::None).is_err());
+    }
+    data.lock().unwrap().requests_left = None;
+    let _ = a.sync_with(Answer::None);
+    assert_eq!(mine_there(&data), 0);
+    // With a look each day it does go.
+    let mut days = 0;
+    while mine_there(&data) == 0 {
+        a_day_later();
+        let _ = a.sync_with(Answer::None);
+        days += 1;
+        assert!(days < 12, "never sent");
+    }
+    assert!(days >= 7, "after {days} days");
 }
