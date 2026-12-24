@@ -5793,3 +5793,64 @@ fn r19_exchanged_copied_and_edited_without_uids() {
     let want = [("a.vcf", "a"), ("b.vcf", "b"), ("c.vcf", "d"), ("d.vcf", "d"), ("e.vcf", "e, edited")];
     assert_eq!(there, want.iter().map(|(n, t)| ((*n).to_owned(), card(None, t))).collect());
 }
+
+/// A new contact without a UID reaches the server, the answer is lost, and
+/// the file is renamed, or moved over another one.
+#[test]
+fn r8_sent_unnoticed_without_a_uid() {
+    for (over, uid) in [(None, true), (Some(None), true), (Some(Some("a")), true)] {
+        let _ = uid;
+        let (data, a) = contacts();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            data.lock().unwrap().put(&format!("{name}.vcf"), &card(match over { Some(Some(_)) => Some(name), _ => None }, name));
+        }
+        a.sync(); a.sync();
+        a.write("new.vcf", &card(None, "New"));
+        data.lock().unwrap().lose_answer = Some("new.vcf".into());
+        assert!(a.sync_with(Answer::None).is_err());
+        fs::rename(a.file("new.vcf"), a.file(if over.is_some() { "a.vcf" } else { "renamed.vcf" })).unwrap();
+        println!("{over:?}: {:?}", a.sync()); a.sync();
+        println!("   {:?}", there(&data));
+        let n = data.lock().unwrap().items.values().filter(|i| i.1.contains("New")).count();
+        assert_eq!(n, 1, "doubled: {over:?}");
+    }
+}
+
+/// The server exchanges the names of two contacts, one with a UID and one
+/// without. Each stays one, edited here or not.
+#[test]
+fn r20_exchanged_there_and_only_one_has_a_uid() {
+    for edited in [None, Some("a"), Some("b")] {
+        for one_uid in [false, true] {
+            let (data, a) = contacts();
+            for (name, uid) in [("a", Some("a")), ("b", None), ("c", Some("c")), ("d", None), ("e", Some("e"))] {
+                data.lock().unwrap().put(&format!("{name}.vcf"), &card(uid, name));
+            }
+            a.sync();
+            a.sync();
+            {
+                let mut d = data.lock().unwrap();
+                d.one_uid = one_uid;
+                let (one, two) = (d.items["a.vcf"].1.clone(), d.items["b.vcf"].1.clone());
+                d.put("a.vcf", &two);
+                d.put("b.vcf", &one);
+            }
+            if let Some(name) = edited {
+                a.write(&format!("{name}.vcf"), &a.text(&format!("{name}.vcf")).replace(&format!("FN:{name}"), "FN:mine"));
+            }
+            for _ in 0..3 {
+                a.sync();
+            }
+            assert_eq!(a.sync(), nothing(), "{edited:?}");
+            let title = |name: &str| if edited == Some(name) { "mine".to_owned() } else { name.to_owned() };
+            let mut want = vec![card(Some("a"), &title("a")), card(None, &title("b")), card(Some("c"), "c"), card(None, "d"), card(Some("e"), "e")];
+            want.sort();
+            let mut there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+            there.sort();
+            let mut here: Vec<String> = a.files().into_values().collect();
+            here.sort();
+            assert_eq!((&there, &here), (&want, &want), "{edited:?} {one_uid}");
+            assert!(a.copies().is_empty());
+        }
+    }
+}
