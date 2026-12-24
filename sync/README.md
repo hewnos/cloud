@@ -85,7 +85,7 @@ Good to know:
 - On a disk that takes `Readme` and `readme` for one name (FAT, exFAT, many network folders) only one of them can be here. The other is reported as `unusable-name` and stays as it is on the server. Tried with a stand-in for such a disk (`--features pretend-fat`), not yet on a real one.
 - `ManyRemovals` also comes when nearly all files have other contents on the server: all of five or more, or more than half and at least twenty. `Answer::Remove` takes the server's, `Answer::Restore` sends the ones here over them. Both hold for the versions of the question and no later ones. The other way there is no question: many files changed here at once are sent.
 - On a plain WebDAV server every folder is listed at each sync, and a file that was sent is read back once: such a server does not say what its version is. If a server gives no tags at all, every file is fetched at each sync and an edit made here is not sent (`no-versions`): nobody could tell what it would replace. A server that gives two versions one tag is believed.
-- A copy of a file that lies more than some thousand letters deep is kept without its folders.
+- A copy of a file that lies more than some thousand letters deep is kept, listed and put back in a folder `deep-…` in place of its own. Take such a conflict from `conflicts`, not from the report, to settle it.
 - Nextcloud's end-to-end encrypted folders are left alone (`encrypted`).
 
 `docs/file-sync.md` in this repository has the plan and what was found out about servers.
@@ -120,7 +120,7 @@ About the folder, for people and for programs that work in it:
 
 - Moving a file away removes its item for everybody. So does moving it into a folder inside the folder, giving it another ending, or starting its name with a dot.
 - When watching the folder for changes, ignore names that start with `.hewn-sync`.
-- Files are exchanged for new ones, not written over: open a file again after a sync. Files from the server can be read by the person only.
+- Files are exchanged for new ones, not written over: open a file again after a sync. Calendar entries and contacts from the server can be read by the person only.
 - To save a file, write the whole of it under another ending and rename it.
 - A newer version of an invitation has the UID of the first. Saved beside it, it is refused by most servers (`status` in the problems); it has to replace the first file.
 

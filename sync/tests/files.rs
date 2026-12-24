@@ -3290,6 +3290,38 @@ fn deeper_than_a_path_can_be() {
     assert_eq!(a.sync(), Report::default());
 }
 
+/// A conflict down there, and a file of the same name at the top: settling
+/// the one does not touch the other.
+#[test]
+fn a_conflict_deeper_than_a_path_can_be() {
+    let (data, a) = start(&["file", "k1", "k2"]);
+    let mut path = String::new();
+    for n in 0..20 {
+        path += &format!("{n}{}", "d".repeat(230));
+        data.lock().unwrap().folder(&path);
+        path += "/";
+    }
+    let file = format!("{path}file");
+    data.lock().unwrap().put(&file, b"one");
+    a.sync();
+    // Edited on both sides, here by way of open folders.
+    let mut around = fs::File::open(a.folder()).unwrap();
+    for name in path.split('/').filter(|n| !n.is_empty()) {
+        around = fs::File::open(format!("/proc/self/fd/{}/{name}", std::os::fd::AsRawFd::as_raw_fd(&around))).unwrap();
+    }
+    fs::write(format!("/proc/self/fd/{}/file", std::os::fd::AsRawFd::as_raw_fd(&around)), "mine").unwrap();
+    data.lock().unwrap().put(&file, b"theirs");
+    a.sync();
+    let kept = conflicts(&a.state()).unwrap();
+    assert_eq!((kept.len(), fs::read_to_string(&kept[0].copy).unwrap()), (1, "mine".to_owned()));
+    assert!(kept[0].file.starts_with("deep-") && kept[0].file.ends_with("/file"), "{}", kept[0].file);
+    settle(&a.folder(), &a.state(), &kept[0], Settle::Mine).unwrap();
+    a.sync();
+    assert_eq!((a.read("file").as_str(), a.read(&kept[0].file).as_str()), ("first file", "mine"));
+    assert_eq!(there(&data, "file").as_deref(), Some("first file"));
+    assert_eq!(a.sync(), Report::default());
+}
+
 /// The person's version goes over the server's, which the server still has:
 /// so it may make way like any other.
 #[test]

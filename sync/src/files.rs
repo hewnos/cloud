@@ -572,8 +572,10 @@ impl Place {
         let mut copy = group.join(&self.below).join(file);
         if copy.as_os_str().len() > LONGEST {
             // The system takes no longer path, though a folder can be so deep.
-            // What was in it matters more than where.
-            copy = group.join(file);
+            // What was in it matters more than where. Not under its bare name:
+            // that would be a file at the top.
+            let around = hex(&hash(self.below.as_os_str().as_encoded_bytes()));
+            copy = group.join(format!("deep-{}", &around[..16])).join(file);
         }
         private_folder(parent(&copy))?;
         let moved = if self.rename_out { fs::rename(from, &copy) } else { Err(ErrorKind::CrossesDevices.into()) };
