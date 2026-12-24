@@ -481,6 +481,12 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
         return Err(Error::OtherFolder);
     }
     let done = match how {
+        // Without a UID the contents say which item it is. If it has another
+        // file by now, it is not to be there twice.
+        Settle::Mine if is_in_another(&place, conflict)? => {
+            place.set_aside(&conflict.copy, &conflict.file)?;
+            Put::Done
+        }
         Settle::Theirs => {
             place.set_aside(&conflict.copy, &conflict.file)?;
             Put::Done
@@ -519,6 +525,17 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
         let _ = fs::remove_dir(group);
     }
     Ok(())
+}
+
+/// Whether the copy has no UID and another file has just its contents.
+fn is_in_another(place: &Place, conflict: &Conflict) -> Result<bool> {
+    let data = fs::read(&conflict.copy)?;
+    if uid_of(&data).is_some() {
+        return Ok(false);
+    }
+    let its = hash(&data);
+    let mut names = entries(&place.folder)?.into_iter().map(|e| e.0).filter(|n| !n.starts_with('.') && *n != conflict.file);
+    Ok(names.any(|n| matches!(place.look(&n), Ok(Look::File { hash, .. }) if hash == its)))
 }
 
 /// The file an item has now: it may have been renamed since the last sync.

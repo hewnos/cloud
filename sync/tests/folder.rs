@@ -5654,3 +5654,36 @@ fn r14_a_question_does_not_count() {
     a.sync_with(Answer::Remove { side: Side::ThisComputer }).unwrap();
     assert_eq!(looked(&a), before + 86_400);
 }
+
+/// A contact without a UID was moved over another one that changed on the
+/// server, and somebody puts it back there: so it has a file of its own again, and there is
+/// a conflict about the other. "Mine" does not bring a second one of it.
+#[test]
+fn r18_mine_is_there_already() {
+    for other_gone in [false, true] {
+        let (data, a) = contacts();
+        for name in ["a", "b"] {
+            data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+        }
+        a.sync();
+        a.sync();
+        fs::rename(a.file("b.vcf"), a.file("a.vcf")).unwrap();
+        data.lock().unwrap().put("a.vcf", &card(None, "a, edited there"));
+        let conflict = a.sync().conflicts.remove(0);
+        data.lock().unwrap().put("b.vcf", &card(None, "b"));
+        a.sync();
+        assert_eq!((a.files().len(), fs::read_to_string(&conflict.copy).unwrap()), (2, card(None, "b")));
+        if other_gone {
+            fs::rename(a.file("a.vcf"), a.file("c.vcf")).unwrap();
+        }
+        settle(&a.folder(), &a.state(), &conflict, Settle::Mine).unwrap();
+        assert!(conflicts(&a.state()).unwrap().is_empty());
+        (0..2).for_each(|_| drop(a.sync()));
+        let mut there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+        there.sort();
+        assert_eq!(there, [card(None, "a, edited there"), card(None, "b")], "other gone {other_gone}");
+        assert_eq!((a.files().len(), a.sync()), (2, nothing()));
+        // The copy is not lost either.
+        assert!(replaced_files(&a.state()).unwrap().iter().any(|r| fs::read_to_string(&r.copy).unwrap() == card(None, "b")));
+    }
+}
