@@ -147,6 +147,11 @@ pub enum Settle {
     /// This computer's version replaces the server's at the next sync. If
     /// the file in the folder was edited since, that edit becomes a conflict
     /// of its own.
+    ///
+    /// One exception: without a UID, and with just these contents in another
+    /// item's file here, it is that item, which got a file of its own. Then
+    /// the server's version stays beside it, and the copy goes to the
+    /// replaced files.
     Mine,
     /// The version in the folder stays; the copy goes to the replaced files.
     Theirs,
@@ -575,14 +580,16 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
     drop_copy(&conflict.copy, state)
 }
 
-/// Whether the copy has no UID and another file has just its contents.
+/// Whether the copy has no UID and another item's file has just its contents.
+/// A file with another ending is no item.
 fn is_in_another(place: &Place, conflict: &Conflict) -> Result<bool> {
     let data = fs::read(&conflict.copy)?;
     if uid_of(&data).is_some() {
         return Ok(false);
     }
     let its = hash(&data);
-    let mut names = entries(&place.folder)?.into_iter().map(|e| e.0).filter(|n| !n.starts_with('.') && *n != conflict.file);
+    let ending = |name: &str| Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
+    let mut names = entries(&place.folder)?.into_iter().map(|e| e.0).filter(|n| !n.starts_with('.') && *n != conflict.file && ending(n).eq_ignore_ascii_case(&ending(&conflict.file)));
     Ok(names.any(|n| matches!(place.look(&n), Ok(Look::File { hash, .. }) if hash == its)))
 }
 
@@ -764,8 +771,8 @@ struct Unknown {
     by_name: BTreeMap<String, String>,
     by_uid: HashMap<String, String>,
     /// Those without a UID by their contents: nothing else tells what they
-    /// are.
-    by_hash: HashMap<Hash, String>,
+    /// are. Several with the same, by name.
+    by_hash: HashMap<Hash, Vec<String>>,
     /// UIDs by file.
     uids: HashMap<String, String>,
 }
@@ -918,7 +925,7 @@ impl Run<'_> {
                 self.unknown.by_name.entry(names.next().unwrap_or_default()).or_insert_with(|| file.clone());
                 self.unknown.by_name.insert(first.unwrap_or_default(), file.clone());
                 if content.uids.is_empty() {
-                    self.unknown.by_hash.insert(content.hash, file.clone());
+                    self.unknown.by_hash.entry(content.hash).or_default().push(file.clone());
                 }
                 if let Some(uid) = content.uid() {
                     self.unknown.by_uid.insert(uid.to_owned(), file.clone());
@@ -1281,10 +1288,12 @@ impl Run<'_> {
         // have something else now, too, or be gone: they changed places.
         let moved: Vec<&Known> = items.iter().filter(|(name, _)| listing.there.contains_key(*name)).map(|(_, known)| known).collect();
         let (by_uid, by_hash): (HashMap<&str, &str>, HashMap<Hash, &str>) = (moved.iter().filter_map(|k| Some((k.uid.as_deref()?, k.file.as_str()))).collect(), moved.iter().filter(|k| k.uid.is_none()).map(|k| (k.hash, k.file.as_str())).collect());
+        // (Two without a UID are asked about in `pair_files` only.)
         let is_anothers = |known: &Known, item: &Peek| match (known.uid.is_some(), item.uid.as_deref()) {
             (true, Some(uid)) => owners.get(uid).is_some_and(|files| files.iter().any(|file| *file != known.file)),
             (false, Some(uid)) => by_uid.get(uid).is_some_and(|file| *file != known.file),
-            (_, None) => by_hash.get(&item.hash).is_some_and(|file| *file != known.file),
+            (true, None) => by_hash.get(&item.hash).is_some_and(|file| *file != known.file),
+            (false, None) => false,
         };
         // Not somebody else's: the server gave it another UID or took it
         // away. Or it took it away while an edit waits here; then `keep`
@@ -1750,8 +1759,12 @@ impl Run<'_> {
         let shape = Shape::of(&item.data, self.block());
         let new = hash(&item.data);
         // Sent from here, and this computer never learned that it arrived.
-        let same = self.unknown.by_hash.get(&new).filter(|file| shape.uid().is_none() && !self.state.items.contains_key(&item.name) && !self.files.has(file));
-        let file = same.cloned().unwrap_or_else(|| self.file_for(&item.name, shape.uid()));
+        // Of several the one with its name comes first, or each would take
+        // the other's file.
+        let is_new = shape.uid().is_none() && !self.state.items.contains_key(&item.name);
+        let same: Vec<&String> = self.unknown.by_hash.get(&new).into_iter().flatten().filter(|file| is_new && !self.files.has(file)).collect();
+        let named = self.unknown.by_name.get(&item.name).filter(|file| same.contains(file));
+        let file = named.or(same.first().copied()).cloned().unwrap_or_else(|| self.file_for(&item.name, shape.uid()));
         if item.data.len() > self.client.options().max_item || !shape.whole {
             self.problem(file, if shape.whole { ProblemReason::TooLarge } else { ProblemReason::NotAnItem }, Some(&item.name));
             return Ok(());
@@ -1878,6 +1891,8 @@ impl Run<'_> {
             return Ok(());
         };
         // The file may be another item's that was not asked for: `give_back`.
+        // (Not so if it has no UID: then every edit of a contact without one
+        // would wait while a server cannot give out some items.)
         if !anew && known.uid.is_none() && !self.not_asked.is_empty() && Shape::of(&data, self.block()).uid().is_some() && self.may_wait(name) {
             self.problem(known.file, ProblemReason::NotDelivered, None);
             return Ok(());
