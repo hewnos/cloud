@@ -2974,6 +2974,8 @@ fn at_random_with_kills() {
         // Names that cannot be on the server get others: which is a problem
         // of the names, not of the engine.
         let odd = |p: &str| p.contains("bad") || p.contains("e\u{301}");
+        // What a cut off run left goes first, or such a folder is not empty.
+        for _ in 0..2 { for c in [&a, &b] { log.push(format!("before {:?}", c.agree())); } }
         for (n, c) in [&a, &b].into_iter().enumerate() {
             for (p, t) in c.all() { if t.is_some() && odd(&p) { fs::rename(c.file(&p), c.file(&format!("{n}{}", p.replace('/', "+").replace("bad", "good").replace("e\u{301}", "e")))).unwrap(); } }
             for (p, t) in c.all().into_iter().rev() { if t.is_none() && odd(&p) { let _ = fs::remove_dir(c.file(&p)); } }
@@ -3381,4 +3383,27 @@ fn nothing_stays_open() {
     }
     let after = open();
     assert!(after <= before + 3, "{before} open after ten syncs, {after} after sixty");
+}
+
+/// Half of a large file is in a folder that the person gives a name that
+/// cannot be on the server, or puts away and makes anew: no run finds it
+/// where it was. It does not stay for good.
+#[test]
+fn a_half_file_that_went_astray() {
+    for changed in [false, true] {
+        let (data, a) = with_pieces(&["x/small", "k1", "k2", "k3", "k4"]);
+        data.lock().unwrap().put("x/large", large(6000, 1).as_bytes());
+        data.lock().unwrap().cuts = Some((2500, 1));
+        let _ = a.sync_with(Answer::None);
+        assert_eq!(a.hidden().len(), 1);
+        if changed {
+            data.lock().unwrap().put("x/large", large(5000, 7).as_bytes());
+        }
+        fs::rename(a.file("x"), a.file("line\nend")).unwrap();
+        (0..3).for_each(|_| drop(a.sync()));
+        assert_eq!(a.hidden(), Vec::<String>::new(), "changed {changed}");
+        let nothing = data.lock().unwrap().log.len();
+        a.sync();
+        assert!(data.lock().unwrap().log.len() < nothing + 5);
+    }
 }

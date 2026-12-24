@@ -90,7 +90,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
     // After any trouble, also in an earlier round, the next run looks for
     // files between two places.
     if result.is_ok() && !run.trouble {
-        run.tree.set_note("busy", Value::Null);
+        run.tree.set_note(BUSY, Value::Null);
     }
     let saved = run.save();
     result.and(saved).map(|()| run.report)
@@ -150,7 +150,8 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
     for entry in fs::read_dir(&room.place.folder).into_iter().flatten().flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
         any |= name.starts_with(".hewn-sync") && name != ".hewn-sync";
-        if usable_here(&name) && !passing(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+        // Also in one whose name cannot be on the server.
+        if !passing(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             folders.push(name);
         }
     }
@@ -168,6 +169,11 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
     }
     Ok(())
 }
+
+/// The note that a run was at work. If it is still there, one was cut off.
+const BUSY: &str = "busy";
+/// The note that a hidden file is somewhere, nobody knows where.
+const ASTRAY: &str = "astray";
 
 /// A file that came and is not in its place yet.
 struct Arrival {
@@ -315,7 +321,7 @@ impl Run<'_> {
                 // As with a lost state: compare everything, remove nothing.
                 self.tree.clear();
             }
-            self.tree.set_note("busy", true.into());
+            self.tree.set_note(BUSY, true.into());
             let id = new_id()?;
             let held = place.set_mark(&Mark { id: id.clone(), collection: ours, count: 0 });
             if held.is_ok() {
@@ -328,8 +334,9 @@ impl Run<'_> {
             other => other?,
         });
         self.rules = Rules::of(&path_of(&self.top));
-        if self.tree.note("busy") == &Value::Bool(true) {
+        if [BUSY, ASTRAY].iter().any(|note| self.tree.note(note) == &Value::Bool(true)) {
             recover(&self.top, self.state, &self.tree, "", &self.client.options().cancel)?;
+            self.tree.set_note(ASTRAY, Value::Null);
         }
         Ok(())
     }
@@ -794,7 +801,7 @@ impl Run<'_> {
         let place = Place::of_files(&path_of(&self.top), self.state, "");
         let (id, count) = (self.tree.note("folder")[0].clone(), self.tree.note("folder")[1].as_u64().unwrap_or(0));
         let there = place.mark().map_or(0, |m| m.count).max(count);
-        self.tree.set_note("busy", true.into());
+        self.tree.set_note(BUSY, true.into());
         self.tree.set_note("folder", json!([id, there]));
         self.tree.save()?;
         if let (Some(text), Some(mark)) = (id.as_str(), &self.mark) {
@@ -1027,7 +1034,10 @@ impl Run<'_> {
         let (path, file) = match made {
             Ok(made) => made,
             // The half file is gone: from the start, the next time.
-            Err(_) if begun.is_some() => return self.raced(&step.path),
+            Err(_) if begun.is_some() => {
+                self.tree.set_note(ASTRAY, true.into());
+                return self.raced(&step.path);
+            }
             Err(e) => return self.disk(&step.path, &e),
         };
         // A server may say no size and never end.
@@ -1081,8 +1091,7 @@ impl Run<'_> {
         if entry.etag.is_some() && its["etag"].as_str() == entry.etag.as_deref() {
             return Some((part, its["length"].as_u64()?));
         }
-        let room = self.room(split(path).0).ok()?;
-        let _ = fs::remove_file(room.place.folder.join(part));
+        self.drop_half(path, &part);
         None
     }
 
@@ -1111,6 +1120,16 @@ impl Run<'_> {
         self.tree.set_note("partial", all.into());
     }
 
+    /// Removes the half of a file. If it is not there, its folder has got
+    /// another name, and nobody saw that: the next run looks everywhere, or
+    /// it would lie there unseen for good.
+    fn drop_half(&mut self, path: &str, part: &str) {
+        let removed = self.room(split(path).0).and_then(|room| fs::remove_file(room.place.folder.join(part)));
+        if removed.is_err() {
+            self.tree.set_note(ASTRAY, true.into());
+        }
+    }
+
     /// Nobody waits for these halves any more. They are of earlier runs: one
     /// that leaves a half ends there. But of a folder that could not be
     /// listed nobody knows.
@@ -1118,10 +1137,8 @@ impl Run<'_> {
         let is_unlisted = |path: &str| std::iter::successors(Some(split(path).0), |at| (!at.is_empty()).then(|| split(at).0)).any(|at| self.unlisted.contains(at));
         let (keep, go): (Vec<Value>, Vec<Value>) = self.tree.note("partial").as_array().cloned().into_iter().flatten().partition(|its| its["file"].as_str().is_some_and(is_unlisted));
         for its in go {
-            if let (Some(path), Some(part)) = (its["file"].as_str(), its["part"].as_str())
-                && let Ok(room) = self.room(split(path).0)
-            {
-                let _ = fs::remove_file(room.place.folder.join(part));
+            if let (Some(path), Some(part)) = (its["file"].as_str(), its["part"].as_str()) {
+                self.drop_half(path, part);
             }
         }
         self.tree.set_note("partial", if keep.is_empty() { Value::Null } else { keep.into() });
