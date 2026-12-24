@@ -5698,10 +5698,11 @@ fn r8_moved_over_another_and_edited_there_without_uids() {
         a.sync(); a.sync();
         fs::rename(a.file("b.vcf"), a.file("a.vcf")).unwrap();
         data.lock().unwrap().put("b.vcf", &card(with.then_some("b"), "b, with a new number"));
-        println!("uids {with}: {:?}", a.sync()); a.sync();
-        println!("   {:?}", there(&data));
-        let n = data.lock().unwrap().items.values().filter(|i| i.1.contains("FN:b")).count();
-        assert_eq!(n, 1, "doubled (uids {with})");
+        (0..2).for_each(|_| drop(a.sync()));
+        assert_eq!(a.sync(), nothing());
+        let mut want: Vec<String> = ["c", "d", "e", "f"].iter().map(|name| card(with.then_some(*name), name)).collect();
+        want.push(card(with.then_some("b"), "b, with a new number"));
+        assert_eq!(both_sides(&a, &data), (sorted(want.clone()), sorted(want)), "uids {with}");
     }
 }
 
@@ -5758,8 +5759,7 @@ fn r19_exchanged_copied_and_edited_without_uids() {
 /// the file is renamed, or moved over another one.
 #[test]
 fn r8_sent_unnoticed_without_a_uid() {
-    for (over, uid) in [(None, true), (Some(None), true), (Some(Some("a")), true)] {
-        let _ = uid;
+    for over in [None, Some(None), Some(Some("a"))] {
         let (data, a) = contacts();
         for name in ["a", "b", "c", "d", "e", "f"] {
             data.lock().unwrap().put(&format!("{name}.vcf"), &card(match over { Some(Some(_)) => Some(name), _ => None }, name));
@@ -5769,10 +5769,12 @@ fn r8_sent_unnoticed_without_a_uid() {
         data.lock().unwrap().lose_answer = Some("new.vcf".into());
         assert!(a.sync_with(Answer::None).is_err());
         fs::rename(a.file("new.vcf"), a.file(if over.is_some() { "a.vcf" } else { "renamed.vcf" })).unwrap();
-        println!("{over:?}: {:?}", a.sync()); a.sync();
-        println!("   {:?}", there(&data));
-        let n = data.lock().unwrap().items.values().filter(|i| i.1.contains("New")).count();
-        assert_eq!(n, 1, "doubled: {over:?}");
+        (0..2).for_each(|_| drop(a.sync()));
+        assert_eq!(a.sync(), nothing());
+        let uid = |name| if matches!(over, Some(Some(_))) { Some(name) } else { None };
+        let mut want: Vec<String> = ["a", "b", "c", "d", "e", "f"].into_iter().filter(|name| over.is_none() || *name != "a").map(|name| card(uid(name), name)).collect();
+        want.push(card(None, "New"));
+        assert_eq!(both_sides(&a, &data), (sorted(want.clone()), sorted(want)), "{over:?}");
     }
 }
 
@@ -5812,5 +5814,110 @@ fn r20_exchanged_there_and_only_one_has_a_uid() {
             assert_eq!((&there, &here), (&want, &want), "{edited:?} {one_uid}");
             assert!(a.copies().is_empty());
         }
+    }
+}
+
+fn sorted(mut all: Vec<String>) -> Vec<String> {
+    all.sort();
+    all
+}
+
+/// The contents of all items here and there.
+fn both_sides(a: &Computer, data: &Shared) -> (Vec<String>, Vec<String>) {
+    (sorted(a.files().into_values().collect()), sorted(data.lock().unwrap().items.values().map(|i| i.1.clone()).collect()))
+}
+
+/// Two contacts, the same in everything and without a UID, on both sides.
+/// The state is lost, or the folder is taken over anew: they stay two.
+#[test]
+fn r21_twins_without_uids_and_a_new_start() {
+    for (one, two) in [("x.vcf", "y.vcf"), ("y.vcf", "x.vcf")] {
+        for take_over in [false, true] {
+            let (data, a) = contacts();
+            for name in [one, two, "z.vcf"] {
+                data.lock().unwrap().put(name, &card(None, if name == "z.vcf" { "z" } else { "twin" }));
+            }
+            a.sync();
+            a.sync();
+            let files = a.files();
+            for _ in 0..3 {
+                if take_over {
+                    a.sync_with(Answer::UseThisFolder).unwrap();
+                } else {
+                    fs::remove_file(a.state()).unwrap();
+                    a.sync();
+                }
+                assert_eq!((a.files(), all_there(&data), a.copies().len()), (files.clone(), 3, 0), "taken over: {take_over}");
+                // And each keeps its file.
+                a.change_state(|state| assert!(state["items"].as_object().unwrap().iter().all(|(name, item)| item["file"] == name.as_str()), "{}", state["items"]));
+                assert_eq!(a.sync(), nothing());
+            }
+        }
+    }
+}
+
+/// Both were made here and reached the server, but not the state.
+#[test]
+fn r21_twins_sent_unnoticed_and_renamed() {
+    let (data, a) = contacts();
+    data.lock().unwrap().put("a.vcf", &card(None, "a"));
+    a.sync();
+    a.sync();
+    for name in ["x.vcf", "y.vcf"] {
+        a.write(name, &card(None, "twin"));
+        data.lock().unwrap().put(name, &card(None, "twin"));
+    }
+    fs::rename(a.file("x.vcf"), a.file("v.vcf")).unwrap();
+    fs::rename(a.file("y.vcf"), a.file("w.vcf")).unwrap();
+    let report = a.sync();
+    assert_eq!((report.sent, report.received, report.conflicts), (vec![], vec![], vec![]));
+    a.sync();
+    assert_eq!((a.files().len(), all_there(&data), a.sync()), (3, 3, nothing()));
+}
+
+/// A backup beside the contact is no other contact: "mine" goes there.
+#[test]
+fn r21_mine_and_a_backup_beside_it() {
+    let (data, a) = contacts();
+    for name in ["a", "b"] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+    }
+    a.sync();
+    a.sync();
+    a.write("a.vcf", &card(None, "mine"));
+    data.lock().unwrap().put("a.vcf", &card(None, "theirs"));
+    let conflict = a.sync().conflicts.remove(0);
+    a.write("a.vcf.bak", &card(None, "mine"));
+    a.write("a.txt", &card(None, "mine"));
+    settle(&a.folder(), &a.state(), &conflict, Settle::Mine).unwrap();
+    a.sync();
+    a.sync();
+    assert_eq!(data.lock().unwrap().items["a.vcf"].1, card(None, "mine"));
+    assert_eq!((all_there(&data), a.sync()), (2, nothing()));
+}
+
+/// The server puts what another item has under the name of an item, and the
+/// other one stays where it is: that is no exchange. The item under its name
+/// changed, and the other is not touched.
+#[test]
+fn r21_only_one_of_the_two_names_changed() {
+    for uid_first in [false, true] {
+        let (data, a) = contacts();
+        for (name, uid) in [("a", Some("a")), ("b", None), ("c", Some("c")), ("d", None)] {
+            data.lock().unwrap().put(&format!("{name}.vcf"), &card(uid, name));
+        }
+        a.sync();
+        a.sync();
+        // "a" has a UID and "b" has none.
+        let (from, to) = if uid_first { ("a.vcf", "b.vcf") } else { ("b.vcf", "a.vcf") };
+        let text = data.lock().unwrap().items[from].1.clone();
+        data.lock().unwrap().put(to, &text);
+        let report = a.sync();
+        assert_eq!((report.sent, report.removed_there), (vec![], vec![]));
+        a.sync();
+        assert_eq!(a.sync(), nothing());
+        let want = sorted(vec![text.clone(), text, card(Some("c"), "c"), card(None, "d")]);
+        assert_eq!(both_sides(&a, &data), (want.clone(), want), "uid first {uid_first}");
+        assert!(a.copies().is_empty());
     }
 }
