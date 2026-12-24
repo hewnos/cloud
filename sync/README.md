@@ -45,7 +45,9 @@ What needs an answer first; until then nothing is done:
 
 An item the server cannot give out is not replaced or removed there for a week after the first failure, since nobody can say what would be lost. Until then it is in the problems (`not-delivered`). After that an edit or a removal made here goes there, and the server's version goes without a copy. If its tag changed as well, it stays as it is and is reported until the server gives it out.
 
-What is left out is in `Report::problems` and `Status::problems`, and does not stop the rest: half a file, several contacts in one file, an item the server refuses or does not keep, a link in a file's place. Look at them besides `last_success`. Such items are tried again at each sync. After ten failures in a row a sync leaves the other items that failed before, or were never asked for, for the next time and ends with an error; each time others come first. So with more than ten items that the server can never give out, every sync ends with an error and `last_success` stands still, though all else is in step: show the problems too. New items and items removed elsewhere but edited here then wait too, for a week at most: they may be there under another name. After that they are sent, and may be there twice. An item that got another name there and is never given out goes to the removed files here, where it stays for thirty days.
+What is left out is in `Report::problems` and `Status::problems`, and does not stop the rest: half a file, several contacts in one file, an item the server refuses or does not keep, a link in a file's place. Look at them besides `last_success`. Such items are tried again at each sync. After ten failures in a row a sync leaves the other items that failed before, or were never asked for, for the next time and ends with an error; each time others come first. So with more than ten items that the server can never give out, every sync ends with an error and `last_success` stands still, though all else is in step: show the problems too. Some edits then wait too, since the item may be there under another name: of items removed elsewhere, of items sent from here that the server was never seen to have, and of contacts that just got a UID. They wait for a week at most (longer when the clock jumped) and are then sent. The item may be there twice after that; a server that refuses a second UID refuses it at each sync, which is said. Files that are new here do not wait.
+
+An item that got another name there and was not read yet goes to the removed files here at once and comes back when it is read. If the server never gives it out, that file goes after thirty days as any other. While an item that failed before is gone on the server and something about it is still to be done here, each sync reads the whole list.
 
 On the disk:
 
@@ -89,7 +91,7 @@ Good to know:
 ## What servers really do
 
 - Nextcloud accepts a sync token from the future and says that nothing changed. This happens after a server is restored from a backup. A new token without any change therefore leads to reading the whole list.
-- Nextcloud reports an item as removed when it was removed and made again under its name. Every item reported as removed is therefore looked for before it counts as gone.
+- Nextcloud reports an item as removed when it was removed and made again under its name. Every item reported as removed is therefore looked for before it counts as gone. If the server leaves it out of that answer, or answers with an error for this one alone, it does count as gone: its file goes to the removed files and comes back with the next whole list, after a week at most.
 - Nextcloud also reports the names of the copies in its trash as removed. Ignore names you do not know.
 - Nextcloud and Radicale refuse a second item with the same UID (409).
 - Nextcloud takes a file with several contacts as one item; Radicale refuses it (400). This library does not send one.
