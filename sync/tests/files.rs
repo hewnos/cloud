@@ -3424,7 +3424,7 @@ fn a_half_file_that_went_astray() {
 #[test]
 fn a_half_file_that_was_copied_along() {
     use std::os::unix::fs::PermissionsExt;
-    for closed in [false, true] {
+    for (gone, closed) in [(false, false), (false, true), (true, false), (true, true)] {
         let (data, a) = with_pieces(&["x/small", "k1", "k2", "k3", "k4"]);
         a.sync();
         data.lock().unwrap().put("x/large", large(6000, 1).as_bytes());
@@ -3436,7 +3436,11 @@ fn a_half_file_that_was_copied_along() {
             fs::copy(entry.path(), a.file("y").join(entry.file_name())).unwrap();
         }
         fs::remove_dir_all(a.file("x")).unwrap();
-        a.sync();
+        if gone {
+            // Nobody asks for it any more.
+            data.lock().unwrap().remove("x/large");
+        }
+        assert_eq!(a.sync().problems, []);
         assert_eq!(a.hidden().len(), 1);
         if closed {
             // Nobody can look into it at the next start.
@@ -3445,7 +3449,7 @@ fn a_half_file_that_was_copied_along() {
             fs::set_permissions(a.file("y"), fs::Permissions::from_mode(0o755)).unwrap();
         }
         (0..2).for_each(|_| drop(a.sync()));
-        assert_eq!(a.hidden(), Vec::<String>::new(), "closed {closed}");
+        assert_eq!(a.hidden(), Vec::<String>::new(), "gone {gone} closed {closed}");
         quiet(&data, &a);
     }
 }
