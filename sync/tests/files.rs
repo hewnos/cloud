@@ -2833,6 +2833,10 @@ fn small_pieces(remote: &str) -> Client {
 /// servers. Nothing that nobody removed is lost, and all come to rest.
 #[test]
 fn at_random_with_kills() {
+    // Is there anybody to kill?
+    let (_data, one) = start(&["a"]);
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "child2", "--nocapture"]).env("R2_BASE", &one.base).env("R2_ADDRESS", &one.remote).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("child: Ok"), "{out:?}");
     let number = |what: &str, or: u64| std::env::var(what).map_or(or, |s| s.parse().unwrap());
     let first = number("HEWN_SYNC_FIRST_SEED", 1);
     for seed in first..first + number("HEWN_SYNC_SEEDS", 3) {
@@ -2913,7 +2917,7 @@ fn at_random_with_kills() {
                 }
                 8 | 9 => {
                     // Killed at any moment.
-                    let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "review2::child2", "--nocapture"]).env("R2_BASE", &c.base).env("R2_ADDRESS", &c.remote).stdout(std::process::Stdio::null()).spawn().unwrap();
+                    let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "child2", "--nocapture"]).env("R2_BASE", &c.base).env("R2_ADDRESS", &c.remote).stdout(std::process::Stdio::null()).spawn().unwrap();
                     let after = 5 + next(90);
                     std::thread::sleep(std::time::Duration::from_millis(after as u64));
                     let _ = child.kill();
@@ -3247,6 +3251,7 @@ fn a_change_the_folders_tag_does_not_tell() {
 /// The server keeps both ways to write an accent as two files, and both are
 /// here. One is removed here, the other there: both go, and the state can
 /// still be read.
+#[cfg(not(feature = "pretend-fat"))]
 #[test]
 fn both_ways_to_write_it_and_one_goes_on_each_side() {
     for around in ["", "x/"] {
@@ -3354,4 +3359,26 @@ fn a_half_file_in_a_folder_that_is_away() {
     assert_eq!(a.sync().received, ["x/y/large"]);
     assert!(data.lock().unwrap().log.contains(&"from 2500".to_owned()));
     assert!(a.hidden().is_empty());
+}
+
+/// Many syncs, each with a client of its own: none leaves a file, a folder
+/// or a connection open. (Run by itself: it counts those of the program.)
+#[test]
+#[ignore = "counts what the whole program has open"]
+fn nothing_stays_open() {
+    let (data, a) = start(&["x/a", "y/b", "c"]);
+    let open = || fs::read_dir("/proc/self/fd").unwrap().count();
+    let mut before = 0;
+    for n in 0..60 {
+        let client = Client::new(&a.remote, "anna", &Secret::new("only-for-the-testbed"), Options { allow_plain_http_to_this_computer: true, ..Options::default() }).unwrap();
+        a.write("x/a", &format!("edit {n}"));
+        data.lock().unwrap().put("y/b", format!("there {n}").as_bytes());
+        sync_files(&client, &a.remote, &a.folder(), &a.state(), Answer::None).unwrap();
+        drop(client);
+        if n == 9 {
+            before = open();
+        }
+    }
+    let after = open();
+    assert!(after <= before + 3, "{before} open after ten syncs, {after} after sixty");
 }
