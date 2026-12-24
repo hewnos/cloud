@@ -710,6 +710,9 @@ struct Unknown {
     /// By the names they have or would get on the server.
     by_name: BTreeMap<String, String>,
     by_uid: HashMap<String, String>,
+    /// Those without a UID by their contents: nothing else tells what they
+    /// are.
+    by_hash: HashMap<Hash, String>,
     /// UIDs by file.
     uids: HashMap<String, String>,
 }
@@ -859,6 +862,9 @@ impl Run<'_> {
                 let first = names.next();
                 self.unknown.by_name.entry(names.next().unwrap_or_default()).or_insert_with(|| file.clone());
                 self.unknown.by_name.insert(first.unwrap_or_default(), file.clone());
+                if content.uids.is_empty() {
+                    self.unknown.by_hash.insert(content.hash, file.clone());
+                }
                 if let Some(uid) = content.uid() {
                     self.unknown.by_uid.insert(uid.to_owned(), file.clone());
                     self.unknown.uids.insert(file.clone(), uid.to_owned());
@@ -1216,7 +1222,15 @@ impl Run<'_> {
         let known_uids = items.values().filter_map(|known| Some((known.uid.as_deref()?, known.file.as_str())));
         let new_uids = files.iter().filter_map(|(file, content)| Some((file, content.as_ref().ok()?))).flat_map(|(file, content)| content.uids.iter().map(|uid| (uid.as_str(), file.as_str())));
         known_uids.chain(new_uids).for_each(|(uid, file)| owners.entry(uid).or_default().push(file));
-        let is_anothers = |known: &Known, item: &Peek| item.uid.as_deref().and_then(|uid| owners.get(uid)).is_some_and(|files| files.iter().any(|file| *file != known.file));
+        // Between one with a UID and one without the name of the other must
+        // have something else now, too, or be gone: they changed places.
+        let moved: Vec<&Known> = items.iter().filter(|(name, _)| listing.there.contains_key(*name)).map(|(_, known)| known).collect();
+        let (by_uid, by_hash): (HashMap<&str, &str>, HashMap<Hash, &str>) = (moved.iter().filter_map(|k| Some((k.uid.as_deref()?, k.file.as_str()))).collect(), moved.iter().filter(|k| k.uid.is_none()).map(|k| (k.hash, k.file.as_str())).collect());
+        let is_anothers = |known: &Known, item: &Peek| match (known.uid.is_some(), item.uid.as_deref()) {
+            (true, Some(uid)) => owners.get(uid).is_some_and(|files| files.iter().any(|file| *file != known.file)),
+            (false, Some(uid)) => by_uid.get(uid).is_some_and(|file| *file != known.file),
+            (_, None) => by_hash.get(&item.hash).is_some_and(|file| *file != known.file),
+        };
         // Not somebody else's: the server gave it another UID or took it
         // away. Or it took it away while an edit waits here; then `keep`
         // makes a conflict of the two, and there is still one item.
@@ -1236,7 +1250,7 @@ impl Run<'_> {
             if known.is_still(&item) && (item.hash == known.hash || !files.contains_key(&known.file)) {
                 known.found(&item);
                 listing.there.remove(&item.name);
-            } else if item.whole && known.uid.is_some() && known.uid != item.uid && (is_anothers(known, &item) || known.seen && !stays(&self.place, known, &item)) {
+            } else if item.whole && known.uid != item.uid && (is_anothers(known, &item) || known.uid.is_some() && known.seen && !stays(&self.place, known, &item)) {
                 if !is_anothers(known, &item) && known.uid.as_ref().zip(item.data.as_ref()).is_some_and(|(uid, theirs)| hash(&with_uid(theirs, uid)) == known.hash) {
                     perhaps.insert(item.name.clone());
                 }
@@ -1291,19 +1305,21 @@ impl Run<'_> {
     /// An item without a UID keeps a file that has one now: a program may
     /// have added it. But if the server has a new item with this UID, the
     /// file is that one's, saved over the first. It was sent from here, and
-    /// this computer never learned that it arrived.
+    /// this computer never learned that it arrived. Without a UID the
+    /// contents tell the same.
     fn give_back(&mut self, files: &Files, listing: &Listing) -> Result<()> {
-        let uid = |known: &Known| match files.get(&known.file) {
-            Some(Ok(content)) if known.uid.is_none() && content.hash != known.hash => content.uid().map(str::to_owned),
+        let which = |uid: Option<&str>, hash: Hash| uid.map(str::to_owned).ok_or(hash);
+        let holds = |known: &Known| match files.get(&known.file) {
+            Some(Ok(content)) if known.uid.is_none() && content.hash != known.hash && content.whole && content.uids.len() < 2 => Some(which(content.uid(), content.hash)),
             _ => None,
         };
-        let claimed: HashMap<String, String> = self.state.items.iter().filter_map(|(name, known)| Some((uid(known)?, name.clone()))).collect();
+        let claimed: HashMap<std::result::Result<String, Hash>, String> = self.state.items.iter().filter_map(|(name, known)| Some((holds(known)?, name.clone()))).collect();
         if claimed.is_empty() {
             return Ok(());
         }
         let unknown: Vec<String> = listing.there.keys().filter(|name| !self.state.items.contains_key(*name)).cloned().collect();
         for item in self.peek_all(unknown)? {
-            if let Some(name) = item.uid.as_ref().and_then(|uid| claimed.get(uid)) {
+            if let Some(name) = claimed.get(&which(item.uid.as_deref(), item.hash)) {
                 let free = self.marked_name(name);
                 if let Some(known) = self.state.items.get_mut(name) {
                     self.files.remove(&known.file);
@@ -1654,12 +1670,14 @@ impl Run<'_> {
     /// Puts the server's version into the folder.
     fn keep(&mut self, item: Item) -> Result<()> {
         let shape = Shape::of(&item.data, self.block());
-        let file = self.file_for(&item.name, shape.uid());
+        let new = hash(&item.data);
+        // Sent from here, and this computer never learned that it arrived.
+        let same = self.unknown.by_hash.get(&new).filter(|file| shape.uid().is_none() && !self.state.items.contains_key(&item.name) && !self.files.has(file));
+        let file = same.cloned().unwrap_or_else(|| self.file_for(&item.name, shape.uid()));
         if item.data.len() > self.client.options().max_item || !shape.whole {
             self.problem(file, if shape.whole { ProblemReason::TooLarge } else { ProblemReason::NotAnItem }, Some(&item.name));
             return Ok(());
         }
-        let new = hash(&item.data);
         let known = self.state.items.get(&item.name).cloned();
         let look = match self.place.look(&file) {
             Ok(look) => look,
