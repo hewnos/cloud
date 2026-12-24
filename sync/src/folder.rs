@@ -321,7 +321,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -782,6 +782,9 @@ struct Run<'a> {
     not_asked: HashSet<String>,
     /// Items with something to be done, but for those removed here.
     pending: HashSet<String>,
+    /// Items of which nobody knows in this run whether the server has them.
+    /// They look as if nothing was to be done.
+    unsure: HashSet<String>,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
     /// The server failed over many items in a row: the rest was left.
@@ -805,6 +808,7 @@ impl Run<'_> {
         let mut listing = self.changes_there(whole)?;
         // Which file and which item on the server belong to which known item
         // is settled here, before anything is taken for new or for gone.
+        self.unsure = listing.unsure.iter().cloned().collect();
         self.pair_files(&files);
         self.pair_items(&files, &mut listing)?;
         self.give_back(&files, &listing)?;
@@ -823,7 +827,7 @@ impl Run<'_> {
             }
         }
         self.question(&plan, answer, &listing)?;
-        self.pending = plan.iter().filter(|step| step.here != Here::Gone).map(|step| step.name.clone()).collect();
+        self.pending = plan.iter().filter(|step| step.here != Here::Gone).map(|step| &step.name).chain(&self.unsure).cloned().collect();
 
         // Files that hold several items, with what is in them.
         let together: HashMap<String, String> = files.iter().filter_map(|(f, c)| Some((f, c.as_ref().ok()?))).filter(|(_, c)| c.uids.len() > 1).flat_map(|(f, c)| c.uids.iter().map(|u| (u.clone(), f.clone()))).collect();
@@ -946,7 +950,6 @@ impl Run<'_> {
         let (theirs, unread) = self.peek(over)?;
         self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
         let mut before = std::mem::take(&mut self.state.unread);
-        let steady = self.state.clock.0;
         for name in over.iter().filter(|name| !self.theirs.contains_key(*name)) {
             let mut since = now;
             if unread.not_asked.contains(name) {
@@ -955,7 +958,7 @@ impl Run<'_> {
                 }
             } else {
                 // A time still to come is from a clock that was wrong.
-                since = before.get(name).copied().filter(|since| *since <= now).map_or(now, |since| since.max(steady));
+                since = before.get(name).copied().filter(|since| *since <= now).unwrap_or(now);
                 self.state.unread.insert(name.clone(), since);
                 if !unread.failed.contains(name) {
                     // Left out without a word: gone, or not given out. The
@@ -963,7 +966,7 @@ impl Run<'_> {
                     self.state.last_whole_list = LIST_WANTED;
                 }
             }
-            if now - since <= WEEK {
+            if now.saturating_sub(since) <= WEEK {
                 self.unreadable.insert(name.clone());
             }
         }
@@ -1545,10 +1548,10 @@ impl Run<'_> {
             }
         }
         // A decision is about an item that is missing. One that is back is
-        // like any other.
+        // like any other. One that may still be missing keeps it.
         let missing: HashSet<&String> = plan.iter().filter(|s| s.there == There::Gone || s.here == Here::Gone).map(|s| &s.name).collect();
         for (name, known) in &mut self.state.items {
-            if !missing.contains(name) {
+            if !missing.contains(name) && !self.unsure.contains(name) {
                 known.decided = None;
             }
         }
@@ -1713,11 +1716,8 @@ impl Run<'_> {
     /// for ever: after a week two copies are better than one on one disk.
     fn may_wait(&mut self, name: &str) -> bool {
         let now = seconds();
-        let since = self.state.waits.entry(name.to_owned()).or_insert(now);
-        // A time still to come is from a clock that was wrong, and one from
-        // before the clock jumped says nothing.
-        *since = (*since).max(self.state.clock.0).min(now);
-        now - *since <= WEEK
+        let since = *self.state.waits.entry(name.to_owned()).or_insert(now);
+        now.saturating_sub(since) <= WEEK
     }
 
     /// Sends a known file. `anew`: the item is no longer on the server.
@@ -2176,8 +2176,16 @@ fn pair<'a>(these: impl Iterator<Item = (Hash, Option<&'a str>)>, those: impl It
 impl State {
     fn look_at_clock(&mut self, now: u64) {
         let (since, last) = self.clock;
-        let jumped = now.checked_sub(last).is_none_or(|passed| passed > CLOCK_JUMP);
+        let passed = now.checked_sub(last);
+        let jumped = passed.is_none_or(|passed| passed > CLOCK_JUMP);
         self.clock = (if jumped { now } else { since }, now);
+        // What waits for a week waits for a week of looking. Of the time
+        // between two runs a day counts at most: the computer was off, or
+        // its clock was wrong. What was waited before still counts.
+        let counts = passed.map_or(0, |passed| passed.min(DAY));
+        for since in self.waits.values_mut().chain(self.unread.values_mut()) {
+            *since = now.saturating_sub(last.saturating_sub(*since) + counts);
+        }
     }
 
     fn removed(&mut self, side: Side) -> &mut Removed {
@@ -2345,6 +2353,31 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A week of looking: not of a computer that is off or of a clock that
+    /// jumps, but nothing that was waited is lost.
+    #[test]
+    fn what_counts_as_waited() {
+        let start = 1_800_000_000;
+        // Days from one run to the next, and the days waited after the last.
+        for (gaps, waited) in [(&[1.0, 1.0, 0.5][..], 2.5), (&[30.0], 1.0), (&[10.0], 1.0), (&[3.0, -20.0, 0.5], 1.5), (&[20.0, 0.25, 20.0, 0.25], 2.5), (&[-400.0, 400.0], 1.0)] {
+            let mut state = State::new(Path::new("/nowhere"), "");
+            state.look_at_clock(start);
+            for times in [&mut state.waits, &mut state.unread] {
+                times.insert("a".into(), start);
+                // From a clock that was wrong.
+                times.insert("b".into(), start + 5 * DAY);
+            }
+            let mut now = start;
+            for gap in gaps {
+                now = now.checked_add_signed((gap * DAY as f64) as i64).unwrap();
+                state.look_at_clock(now);
+            }
+            for times in [&state.waits, &state.unread] {
+                assert_eq!((now - times["a"], now - times["b"]), ((waited * DAY as f64) as u64, (waited * DAY as f64) as u64), "{gaps:?}");
+            }
+        }
+    }
 
     /// Each time others come first, or the same would wait for ever.
     #[test]
