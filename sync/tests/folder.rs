@@ -5569,3 +5569,62 @@ fn r11_called_removed_and_left_out() {
     assert_eq!(report.removed_here, [""; 0]);
     assert!(a.file("e5.ics").exists());
 }
+
+/// An item made here that the server took and never had. In some runs nobody
+/// gets to ask for it, and then nothing seems to be done about it. Its week
+/// goes on all the same.
+#[test]
+fn r12_a_week_of_an_item_never_seen() {
+    let (data, a, _) = start(30);
+    a.sync();
+    a.sync();
+    a.write("new.ics", &event("new", "mine"));
+    data.lock().unwrap().swallows_with_tag = true;
+    a.sync();
+    broken_for_good(&data, 25, false);
+    let (mut begun, mut runs) = (None, 0);
+    for _ in 0..14 {
+        let _ = a.sync_with(Answer::None);
+        match (begun, since(&a, "waits", "new.ics")) {
+            (None, now) => begun = now,
+            (then, now) => assert_eq!(then, now, "begun anew after {runs} runs"),
+        }
+        runs += usize::from(begun.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+    }
+    assert!(runs > 3);
+    data.lock().unwrap().swallows_with_tag = false;
+    days_pass(&a, 8);
+    for _ in 0..20 {
+        let _ = a.sync_with(Answer::None);
+        if mine_there(&data) == 1 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+    }
+    panic!("never sent");
+}
+
+/// "Put them back" holds until they are back, also when some runs do not get
+/// to ask for them. No file leaves the folder.
+#[test]
+fn r12_put_back_holds_until_it_is_done() {
+    let (data, a, _) = start(20);
+    a.sync();
+    a.sync();
+    for i in 0..8 {
+        data.lock().unwrap().delete(&format!("e{i}.ics"));
+    }
+    assert!(matches!(a.sync_with(Answer::None), Err(Error::ManyRemovals { .. })));
+    broken_for_good(&data, 25, false);
+    let _ = a.sync_with(Answer::Restore { side: Side::ThisComputer });
+    for run in 0..14 {
+        let result = a.sync_with(Answer::None);
+        assert!(!matches!(result, Err(Error::ManyRemovals { .. })), "asked again after {run} runs");
+        assert_eq!(a.files().len(), 20, "after {run} runs");
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+    }
+    data.lock().unwrap().poisons.clear();
+    (0..3).for_each(|_| drop(a.sync()));
+    assert_eq!((a.files().len(), all_there(&data), a.sync()), (45, 45, nothing()));
+}
