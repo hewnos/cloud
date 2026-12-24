@@ -5961,3 +5961,30 @@ fn r21_only_one_of_the_two_names_changed() {
         assert!(a.copies().is_empty());
     }
 }
+
+/// As `r9_renamed_over_a_new_one_in_the_middle`, but over the file of a
+/// known contact that was edited and is about to be sent.
+#[test]
+fn r22_renamed_over_a_known_one_in_the_middle() {
+    for restore in [false, true] {
+        let (data, a) = contacts();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+        }
+        a.sync();
+        a.sync();
+        a.write("a.vcf", &card(None, "a, edited"));
+        let (from, to) = (a.file("b.vcf"), a.file("a.vcf"));
+        data.lock().unwrap().at_request = Some((1, Box::new(move || fs::rename(&from, &to).unwrap())));
+        let report = a.sync();
+        assert!(data.lock().unwrap().at_request.is_none());
+        assert_eq!((report.sent, report.problems), (vec![], vec![Problem { file: "a.vcf".into(), reason: ProblemReason::ChangedMeanwhile }]));
+        ["c.vcf", "d.vcf", "e.vcf"].iter().for_each(|name| fs::remove_file(a.file(name)).unwrap());
+        let Err(Error::ManyRemovals { side, .. }) = a.sync_with(Answer::None) else { panic!("no question") };
+        a.sync_with(if restore { Answer::Restore { side } } else { Answer::Remove { side } }).unwrap();
+        a.sync();
+        assert_eq!(a.sync(), nothing());
+        let want: Vec<String> = (if restore { &["a", "b", "c", "d", "e", "f"][..] } else { &["b", "f"] }).iter().map(|name| card(None, name)).collect();
+        assert_eq!(both_sides(&a, &data), (sorted(want.clone()), sorted(want)), "restore {restore}");
+    }
+}
