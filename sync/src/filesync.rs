@@ -151,8 +151,9 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
         Ok(room) => room,
         Err(e) => return Ok(e.kind() == ErrorKind::NotFound),
     };
-    let drive = |folder: &OwnedFd| Ok::<_, std::io::Error>(fs::metadata(path_of(folder))?.dev());
-    if !path.is_empty() && (drive(&room.folder)? != drive(top)? || room.place.mark().is_some()) {
+    let drive = |folder: &OwnedFd| fs::metadata(path_of(folder)).map(|m| m.dev());
+    let (Ok(its), Ok(ours)) = (drive(&room.folder), drive(top)) else { return Ok(false) };
+    if !path.is_empty() && (its != ours || room.place.mark().is_some()) {
         return Ok(true);
     }
     let Ok(entries) = fs::read_dir(&room.place.folder) else { return Ok(false) };
@@ -184,7 +185,9 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
 
 /// The note that a run was at work. If it is still there, one was cut off.
 const BUSY: &str = "busy";
-/// The note that a hidden file is somewhere, nobody knows where.
+/// The note that a hidden file is somewhere, nobody knows where. It stays
+/// until all folders could be looked through; while one can never be opened,
+/// each start looks through all.
 const ASTRAY: &str = "astray";
 
 /// A file that came and is not in its place yet.
