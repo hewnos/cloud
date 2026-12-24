@@ -140,14 +140,25 @@ fn is_the_one(tree: &Tree, mark: Option<&Mark>) -> bool {
 }
 
 /// After a run that was cut off: puts files that lie between two places
-/// where they belong, in every folder.
-fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel) -> Result<()> {
+/// where they belong, in every folder. Not on other drives, and not in a
+/// folder that is synced by itself: what lies there is not ours. Whether all
+/// others could be looked through; those with a name that is no text, and
+/// those deeper than any that is synced, do not count.
+fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel) -> Result<bool> {
     cancel.check()?;
     let number = path.split('/').filter(|name| !name.is_empty()).try_fold(ROOT, |at, name| tree.find(at, name));
-    let Ok(room) = open_room(top, state, path) else { return Ok(()) };
+    let room = match open_room(top, state, path) {
+        Ok(room) => room,
+        Err(e) => return Ok(e.kind() == ErrorKind::NotFound),
+    };
+    let drive = |folder: &OwnedFd| Ok::<_, std::io::Error>(fs::metadata(path_of(folder))?.dev());
+    if !path.is_empty() && (drive(&room.folder)? != drive(top)? || room.place.mark().is_some()) {
+        return Ok(true);
+    }
+    let Ok(entries) = fs::read_dir(&room.place.folder) else { return Ok(false) };
     let mut folders = Vec::new();
     let mut any = false;
-    for entry in fs::read_dir(&room.place.folder).into_iter().flatten().flatten() {
+    for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
         any |= name.starts_with(".hewn-sync") && name != ".hewn-sync";
         // Also in one whose name cannot be on the server.
@@ -162,12 +173,13 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
         room.place.settle_down()?;
     }
     drop(room);
+    let mut all = true;
     if path.split('/').count() < MAX_DEPTH {
         for name in folders {
-            recover(top, state, tree, &join(path, &name), cancel)?;
+            all &= recover(top, state, tree, &join(path, &name), cancel)?;
         }
     }
-    Ok(())
+    Ok(all)
 }
 
 /// The note that a run was at work. If it is still there, one was cut off.
@@ -334,8 +346,7 @@ impl Run<'_> {
             other => other?,
         });
         self.rules = Rules::of(&path_of(&self.top));
-        if [BUSY, ASTRAY].iter().any(|note| self.tree.note(note) == &Value::Bool(true)) {
-            recover(&self.top, self.state, &self.tree, "", &self.client.options().cancel)?;
+        if [BUSY, ASTRAY].iter().any(|note| self.tree.note(note) == &Value::Bool(true)) && recover(&self.top, self.state, &self.tree, "", &self.client.options().cancel)? {
             self.tree.set_note(ASTRAY, Value::Null);
         }
         Ok(())

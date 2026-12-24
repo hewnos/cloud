@@ -433,6 +433,16 @@ impl Computer {
     }
 }
 
+impl Computer {
+    /// As if the last run had noted this.
+    fn change_note(&self, name: &str, is: &str) {
+        use sha2::Digest;
+        let line = format!(r#"{{"is":{is},"note":"{name}"}}"#);
+        let mark: String = sha2::Sha256::digest(&line).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        writeln!(fs::OpenOptions::new().append(true).open(self.state()).unwrap(), "{mark} {line}").unwrap();
+    }
+}
+
 impl Drop for Computer {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
@@ -3406,4 +3416,53 @@ fn a_half_file_that_went_astray() {
         a.sync();
         assert!(data.lock().unwrap().log.len() < nothing + 5);
     }
+}
+
+/// Half of a large file in a folder that was copied under another name, with
+/// all that is hidden in it, and then removed. All goes well otherwise, so
+/// only the note that it is astray brings it to light.
+#[test]
+fn a_half_file_that_was_copied_along() {
+    use std::os::unix::fs::PermissionsExt;
+    for closed in [false, true] {
+        let (data, a) = with_pieces(&["x/small", "k1", "k2", "k3", "k4"]);
+        a.sync();
+        data.lock().unwrap().put("x/large", large(6000, 1).as_bytes());
+        data.lock().unwrap().cuts = Some((2500, 1));
+        let _ = a.sync_with(Answer::None);
+        assert_eq!(a.hidden().len(), 1);
+        fs::create_dir(a.file("y")).unwrap();
+        for entry in fs::read_dir(a.file("x")).unwrap().flatten() {
+            fs::copy(entry.path(), a.file("y").join(entry.file_name())).unwrap();
+        }
+        fs::remove_dir_all(a.file("x")).unwrap();
+        a.sync();
+        assert_eq!(a.hidden().len(), 1);
+        if closed {
+            // Nobody can look into it at the next start.
+            fs::set_permissions(a.file("y"), fs::Permissions::from_mode(0o000)).unwrap();
+            a.sync();
+            fs::set_permissions(a.file("y"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (0..2).for_each(|_| drop(a.sync()));
+        assert_eq!(a.hidden(), Vec::<String>::new(), "closed {closed}");
+        quiet(&data, &a);
+    }
+}
+
+/// A folder in the folder that is synced by itself, with hidden files of its
+/// own sync: looking for ours does not touch them.
+#[test]
+fn what_another_sync_left_is_not_ours() {
+    let (_data, a) = with_pieces(&["x/small", "k"]);
+    fs::create_dir(a.file("own")).unwrap();
+    fs::copy(a.file(".hewn-sync"), a.file("own/.hewn-sync")).unwrap();
+    let theirs = ["own/.hewn-sync.0123456789ab-1.part", "own/.hewn-sync-0123.tmp"];
+    theirs.iter().for_each(|name| a.write(name, "half of theirs"));
+    a.write("x/.hewn-sync.0123456789ab-1.part", "half of ours");
+    a.change_note("busy", "true");
+    a.sync();
+    assert!(theirs.iter().all(|name| a.read(name) == "half of theirs"));
+    assert!(!a.file("x/.hewn-sync.0123456789ab-1.part").exists());
+    assert!(a.kept("conflicts").is_empty());
 }
