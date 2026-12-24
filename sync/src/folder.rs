@@ -325,6 +325,8 @@ struct State {
     /// Items whose edits wait because the server may have them under another
     /// name, and since when.
     waits: BTreeMap<String, u64>,
+    /// So much was added to these waits at the start of this run. Not saved.
+    counted: u64,
 }
 
 /// Syncs `folder` with `collection` once. The state goes to `state`, a file
@@ -342,8 +344,11 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), looked: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
+    if !run.looked {
+        run.state.looked_at_nothing();
+    }
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
     // What was done so far is kept, whatever stopped the rest.
@@ -840,6 +845,8 @@ struct Run<'a> {
     /// Items of which nobody knows in this run whether the server has them.
     /// They look as if nothing was to be done.
     unsure: HashSet<String>,
+    /// The server was asked, and no question is open.
+    looked: bool,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
     /// The server failed over many items in a row: the rest was left.
@@ -882,6 +889,7 @@ impl Run<'_> {
             }
         }
         self.question(&plan, answer, &listing)?;
+        self.looked = true;
         self.pending = plan.iter().filter(|step| step.here != Here::Gone).map(|step| &step.name).chain(&self.unsure).cloned().collect();
 
         // Files that hold several items, with what is in them.
@@ -984,7 +992,7 @@ impl Run<'_> {
         }
         // Also of those that took another way this time: a wait goes on until
         // the edit is sent.
-        self.state.waits.retain(|name, _| self.pending.contains(name));
+        self.state.waits.retain(|name, _| self.pending.contains(name) && self.state.items.contains_key(name));
         self.state.token = listing.token;
         self.state.left = std::mem::take(&mut self.left);
         if listing.whole && self.state.last_whole_list != LIST_WANTED {
@@ -1001,7 +1009,8 @@ impl Run<'_> {
 
     /// Reads what the server has where this run will write or remove.
     fn look_at_theirs(&mut self, over: &[String]) -> Result<()> {
-        let now = seconds();
+        // As at the start of the run: see `look_at_clock`.
+        let now = self.state.clock.1;
         let (theirs, unread) = self.peek(over)?;
         self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
         let mut before = std::mem::take(&mut self.state.unread);
@@ -1602,10 +1611,12 @@ impl Run<'_> {
             }
         }
         // A decision is about an item that is missing. One that is back is
-        // like any other. One that may still be missing keeps it.
+        // like any other. "Put it back" also holds for
+        // one that may still be missing.
         let missing: HashSet<&String> = plan.iter().filter(|s| s.there == There::Gone || s.here == Here::Gone).map(|s| &s.name).collect();
         for (name, known) in &mut self.state.items {
-            if !missing.contains(name) && !self.unsure.contains(name) {
+            let holds = self.unsure.contains(name) && known.decided == Some(Decided::Restore);
+            if !missing.contains(name) && !holds {
                 known.decided = None;
             }
         }
@@ -1794,7 +1805,8 @@ impl Run<'_> {
     /// Whether an edit can wait until it is clear what the server has. Not
     /// for ever: after a week two copies are better than one on one disk.
     fn may_wait(&mut self, name: &str) -> bool {
-        let now = seconds();
+        // As at the start of the run: see `look_at_clock`.
+        let now = self.state.clock.1;
         let since = *self.state.waits.entry(name.to_owned()).or_insert(now);
         now.saturating_sub(since) <= WEEK
     }
@@ -2275,6 +2287,16 @@ impl State {
         for since in self.waits.values_mut().chain(self.unread.values_mut()) {
             *since = now.saturating_sub(last.saturating_sub(*since) + counts);
         }
+        self.counted = counts;
+    }
+
+    /// The run did not get to look at anything: the time before it does not
+    /// count.
+    fn looked_at_nothing(&mut self) {
+        for since in self.waits.values_mut().chain(self.unread.values_mut()) {
+            *since += self.counted;
+        }
+        self.counted = 0;
     }
 
     fn removed(&mut self, side: Side) -> &mut Removed {
@@ -2310,6 +2332,7 @@ impl State {
             copies_dropped: None,
             unread: BTreeMap::new(),
             waits: BTreeMap::new(),
+            counted: 0,
         }
     }
 
@@ -2465,6 +2488,13 @@ mod tests {
             for times in [&state.waits, &state.unread] {
                 assert_eq!((now - times["a"], now - times["b"]), ((waited * DAY as f64) as u64, (waited * DAY as f64) as u64), "{gaps:?}");
             }
+            // A run that looks at nothing adds nothing.
+            let before = now - state.waits["a"];
+            now += DAY / 2;
+            state.look_at_clock(now);
+            assert_eq!(now - state.waits["a"], before + DAY / 2);
+            state.looked_at_nothing();
+            assert_eq!((now - state.waits["a"], now - state.unread["b"]), (before, before));
         }
     }
 
