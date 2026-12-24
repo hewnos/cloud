@@ -569,7 +569,12 @@ impl Place {
     }
 
     fn move_to(&self, from: &Path, base: &Path, group: PathBuf, file: &str) -> io::Result<PathBuf> {
-        let copy = group.join(&self.below).join(file);
+        let mut copy = group.join(&self.below).join(file);
+        if copy.as_os_str().len() > LONGEST {
+            // The system takes no longer path, though a folder can be so deep.
+            // What was in it matters more than where.
+            copy = group.join(file);
+        }
         private_folder(parent(&copy))?;
         let moved = if self.rename_out { fs::rename(from, &copy) } else { Err(ErrorKind::CrossesDevices.into()) };
         match moved {
@@ -596,6 +601,8 @@ struct Synced<'a> {
 }
 
 const MINE: &str = "-mine";
+/// Linux takes 4096 bytes. Beside it lies a file with a longer name at times.
+const LONGEST: usize = 3800;
 
 /// The ending for a file whose name is not known any more.
 fn extension(path: &Path) -> &'static str {

@@ -107,10 +107,11 @@ pub(crate) fn straighten(rules: Rules, tree: &Tree, here: &mut Here, there: &mut
                 if !is_known(name) {
                     stuck_here.push(join(folder, name));
                 }
-            } else if !is_known(theirs) || name.nfc().eq(theirs.nfc()) {
+            } else if !is_known(theirs) || !is_known(name) && name.nfc().eq(theirs.nfc()) {
                 respell.push(Respell { from: join(folder, name), to: join(folder, theirs) });
             }
-            // Else it was given other letters here, which goes there.
+            // Else it was given other letters here, which goes there; or both
+            // are known, as two files, and each has lost its other side.
         }
     }
     for path in stuck_here {

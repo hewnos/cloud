@@ -69,7 +69,7 @@ pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, an
             return Err(e);
         }
     };
-    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, rules: Rules::default(), looked: Here::new(), unsent: HashMap::new(), held: Vec::new(), strays: None, forbidden: HashSet::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
+    let mut run = Run { client, remote, state, tree, top, mark: None, counted: false, rooms: HashMap::new(), waiting: Vec::new(), run: new_id()?[..12].to_owned(), parts: 0, rules: Rules::default(), looked: Here::new(), unsent: HashMap::new(), held: Vec::new(), unlisted: HashSet::new(), strays: None, forbidden: HashSet::new(), unsaved: 0, report: Report::default(), tags: HashMap::new(), undone: HashSet::new(), trouble: false, raced: Vec::new(), too_large_there: None, full_here: false, immovable: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     // What was done so far is kept, whatever stopped the rest.
@@ -202,6 +202,8 @@ struct Run<'a> {
     unsent: HashMap<Hash, Vec<String>>,
     /// Contents here under names that are left alone.
     held: Vec<(Hash, String)>,
+    /// Folders the server did not list in this round.
+    unlisted: HashSet<String>,
     /// The disk's numbers of files here that are not synced in this round,
     /// with their paths; looked up when first needed.
     strays: Option<HashMap<u64, String>>,
@@ -238,6 +240,7 @@ impl Run<'_> {
             self.raced.clear();
             let mut here = look_around(&path_of(&self.top), &self.tree, self.client.options().max_items, &self.client.options().cancel)?;
             let mut there = self.list(whole)?;
+            self.unlisted.clone_from(&there.failed);
             let (respell, held) = straighten(self.rules, &self.tree, &mut here, &mut there);
             self.held = held;
             self.adopt(&here, &there);
@@ -1109,16 +1112,19 @@ impl Run<'_> {
     }
 
     /// Nobody waits for these halves any more. They are of earlier runs: one
-    /// that leaves a half ends there.
+    /// that leaves a half ends there. But of a folder that could not be
+    /// listed nobody knows.
     fn drop_partial(&mut self) {
-        for its in self.tree.note("partial").as_array().cloned().into_iter().flatten() {
+        let is_unlisted = |path: &str| std::iter::successors(Some(split(path).0), |at| (!at.is_empty()).then(|| split(at).0)).any(|at| self.unlisted.contains(at));
+        let (keep, go): (Vec<Value>, Vec<Value>) = self.tree.note("partial").as_array().cloned().into_iter().flatten().partition(|its| its["file"].as_str().is_some_and(is_unlisted));
+        for its in go {
             if let (Some(path), Some(part)) = (its["file"].as_str(), its["part"].as_str())
                 && let Ok(room) = self.room(split(path).0)
             {
                 let _ = fs::remove_file(room.place.folder.join(part));
             }
         }
-        self.tree.set_note("partial", Value::Null);
+        self.tree.set_note("partial", if keep.is_empty() { Value::Null } else { keep.into() });
     }
 
     /// Puts all files that came into their places.
@@ -1670,7 +1676,8 @@ pub(crate) fn put_over(folder: &Path, state: &Path, conflict: &Conflict) -> Resu
     let known = conflict.file.split('/').try_fold(ROOT, |at, name| tree.find(at, name)).and_then(|n| tree.get(n));
     // What the last sync left there is no edit.
     let synced: Vec<Hash> = known.and_then(|n| if let What::File { hash, seen: true, .. } = n.what { Some(hash) } else { None }).into_iter().collect();
-    match room.place.put(name, Fill::File(&conflict.copy), &synced, true)? {
+    // It is the server's: it was seen there.
+    match room.place.put(name, Fill::File(&conflict.copy), &synced, false)? {
         Put::NotAFile => Err(Error::Disk(ErrorKind::AlreadyExists)),
         Put::Done | Put::Kept(_) => Ok(room.place.settle_down()?),
     }

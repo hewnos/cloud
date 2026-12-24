@@ -28,6 +28,8 @@ use crate::error::{Error, Fingerprint, Result};
 use crate::files::{Hash, hex, replace_own};
 use crate::http::Cancel;
 
+/// The note with the next number to be given.
+const NEXT: &str = "next";
 /// The folder that is synced. Every other number is larger.
 pub(crate) const ROOT: u64 = 0;
 /// Folders inside folders.
@@ -158,6 +160,9 @@ impl Tree {
 
     fn replay(&mut self, line: &Value) -> Option<()> {
         if let Some(name) = line["note"].as_str() {
+            if name == NEXT {
+                self.next = self.next.max(line["is"].as_u64()?);
+            }
             self.notes.insert(name.to_owned(), line["is"].clone());
         } else if let Some(number) = line["gone"].as_u64() {
             self.take_out(number)?;
@@ -233,8 +238,12 @@ impl Tree {
         Some(names)
     }
 
-    /// Forgets everything but the notes.
+    /// Forgets everything but the notes, and of those what was decided about
+    /// files.
     pub fn clear(&mut self) {
+        for name in ["question", "remove", "restore", "mine", "theirs", "held"] {
+            self.notes.remove(name);
+        }
         self.nodes.clear();
         self.inside.clear();
         // Written anew at the next `save`.
@@ -259,14 +268,18 @@ impl Tree {
     }
 
     /// Changes what is known of one, also its name or folder. The caller
-    /// sees to it that the name is free there.
+    /// sees to it that the name is free there. If it is not, nothing changes:
+    /// a state with two of one name could never be read again.
     pub fn set(&mut self, number: u64, node: Node) {
         if self.nodes.get(&number) == Some(&node) {
             return;
         }
+        if self.find(node.parent, &node.name).is_some_and(|other| other != number) {
+            debug_assert!(false, "two with one name");
+            return;
+        }
         self.write(&show_node(number, &node));
-        let free = self.put_in(number, node).is_some();
-        debug_assert!(free, "two with one name");
+        self.put_in(number, node);
     }
 
     /// Forgets one. A folder must be empty.
@@ -288,6 +301,9 @@ impl Tree {
     pub fn save(&mut self) -> Result<()> {
         // Now and then without the lines that later ones made useless.
         if self.lines == 0 || self.lines > 2 * (self.nodes.len() + self.notes.len()) + 1000 {
+            // A number is never given twice, also when the last ones are gone:
+            // decisions name files by number.
+            self.notes.insert(NEXT.to_owned(), self.next.into());
             let mut all = seal(&json!({ "version": 1, "what": "hewn-sync files", "root": self.root }));
             self.notes.iter().for_each(|(name, value)| all.push_str(&seal(&json!({ "note": name, "is": value }))));
             self.nodes.iter().for_each(|(number, node)| all.push_str(&seal(&show_node(*number, node))));
@@ -772,6 +788,33 @@ mod tests {
         let cancel = Cancel::default();
         cancel.cancel();
         assert_eq!(look_around(&room.0.join("folder"), &tree, 1000, &cancel), Err(Error::Cancelled));
+    }
+
+    /// Decisions name files by number: none is given twice.
+    #[test]
+    fn a_number_is_given_once() {
+        let room = Room::new("numbers");
+        let mut tree = room.load().unwrap();
+        let file = |name: &str| Node { parent: ROOT, name: name.into(), id: None, what: What::File { hash: [1; 32], stamp: None, etag: String::new(), seen: true } };
+        tree.add(file("a"));
+        let last = tree.add(file("b"));
+        tree.set_note("remove", json!([last]));
+        tree.forget(last);
+        // Written anew, without a word of the last one.
+        tree.lines = 0;
+        tree.save().unwrap();
+        let mut tree = room.load().unwrap();
+        assert_eq!(tree.add(file("c")), last + 1);
+        tree.clear();
+        assert_eq!(tree.note("remove"), &Value::Null);
+        assert_eq!(tree.add(file("d")), last + 2);
+        // A name that is taken changes nothing, on the disk either.
+        tree.save().unwrap();
+        let (number, taken) = (tree.add(file("e")), file("d"));
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tree.set(number, taken)));
+        assert_eq!(done.is_err(), cfg!(debug_assertions));
+        tree.save().unwrap();
+        assert!(room.load().unwrap().find(ROOT, "e").is_some());
     }
 
     /// A file that looks the same is not read; one that was changed is, also

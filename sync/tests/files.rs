@@ -3241,3 +3241,85 @@ fn a_change_the_folders_tag_does_not_tell() {
     a.sync();
     quiet(&data, &a);
 }
+
+// Found by the third independent review.
+
+/// The server keeps both ways to write an accent as two files, and both are
+/// here. One is removed here, the other there: both go, and the state can
+/// still be read.
+#[test]
+fn both_ways_to_write_it_and_one_goes_on_each_side() {
+    for around in ["", "x/"] {
+        let (one, two) = (format!("{around}Caf\u{e9}"), format!("{around}Cafe\u{301}"));
+        for (here, away) in [(&one, &two), (&two, &one)] {
+            let (data, a) = start(&[&one, &two, "k1", "k2", "k3", "k4", "k5", "k6"]);
+            a.sync();
+            a.sync();
+            fs::remove_file(a.file(here)).unwrap();
+            data.lock().unwrap().remove(away);
+            let report = a.sync();
+            assert_eq!((report.moved, report.sent, report.conflicts), (vec![], vec![], vec![]));
+            quiet(&data, &a);
+            assert!(!a.file(&one).exists() && !a.file(&two).exists());
+            assert_eq!(a.kept("removed").into_values().collect::<Vec<_>>(), [format!("first {away}")]);
+        }
+    }
+}
+
+/// Folders so deep that no path leads there any more. An old version is kept
+/// all the same, and the next syncs go on.
+#[test]
+fn deeper_than_a_path_can_be() {
+    let (data, a) = start(&["k1", "k2", "k3", "k4"]);
+    let mut path = String::new();
+    for n in 0..20 {
+        path += &format!("{n}{}", "d".repeat(230));
+        data.lock().unwrap().folder(&path);
+        path += "/";
+    }
+    let file = format!("{path}file");
+    data.lock().unwrap().put(&file, b"one");
+    assert_eq!(a.sync().problems, []);
+    data.lock().unwrap().put(&file, b"two");
+    let report = a.sync();
+    assert_eq!((report.received, report.problems), (vec![file.clone()], vec![]));
+    assert_eq!(a.kept("replaced").into_iter().map(|(name, text)| (name.rsplit('/').next().unwrap().to_owned(), text)).collect::<Vec<_>>(), [("file".to_owned(), "one".to_owned())]);
+    data.lock().unwrap().remove(&file);
+    a.sync();
+    assert!(a.kept("removed").into_values().any(|text| text == "two"));
+    assert_eq!(a.sync(), Report::default());
+}
+
+/// The person's version goes over the server's, which the server still has:
+/// so it may make way like any other.
+#[test]
+fn what_mine_replaces_is_not_mine() {
+    let (data, a) = start(&["a", "k"]);
+    a.sync();
+    a.sync();
+    a.write("a", "mine");
+    data.lock().unwrap().put("a", b"theirs");
+    let conflict = a.sync().conflicts.remove(0);
+    a.sync();
+    settle(&a.folder(), &a.state(), &conflict, Settle::Mine).unwrap();
+    let groups: Vec<String> = replaced_files(&a.state()).unwrap().iter().map(|r| r.copy.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned()).collect();
+    assert_eq!((groups.len(), groups[0].ends_with("-mine")), (1, false));
+}
+
+/// Half of a large file is here, and its folder cannot be listed for a while.
+#[test]
+fn a_half_file_in_a_folder_that_is_away() {
+    let (data, a) = with_pieces(&["x/y/small", "k"]);
+    data.lock().unwrap().put("x/y/large", large(6000, 1).as_bytes());
+    data.lock().unwrap().cuts = Some((2500, 1));
+    let _ = a.sync_with(Answer::None);
+    assert_eq!(a.hidden().len(), 1);
+    data.lock().unwrap().refuses = Some(("PROPFIND x".into(), 503));
+    a.sync();
+    assert_eq!(a.hidden().len(), 1, "thrown away");
+    data.lock().unwrap().refuses = None;
+    data.lock().unwrap().log.clear();
+    assert_eq!(a.sync().received, ["x/y/large"]);
+    assert!(data.lock().unwrap().log.contains(&"from 2500".to_owned()));
+    assert!(a.hidden().is_empty());
+}

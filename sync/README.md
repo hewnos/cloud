@@ -68,7 +68,8 @@ What is different:
 
 - Every byte counts, line ends too. Whether a file changed is seen by its size, times and number on the disk; only one that looks different is read.
 - What was renamed or moved on one side is moved on the other (`Report::moved`). What is in doubt is removed and sent again.
-- A folder goes only when it is empty. If something not synced is still in it here, it stays (`not-empty`).
+- A folder goes only when it is empty. If something not synced is still in it here, it stays (`not-empty`). On the server it is looked at right before; what somebody puts there in that very moment goes with it, to the server's trash if it has one.
+- New files and folders from the server get the permissions the account gives to any new file, so others on the computer may read them. (Calendars and contacts can be read by the person only.)
 - In a folder on the server that may only be read, a removed file comes back, and an edited or new one is a problem (`forbidden`) and stays here.
 - Where a file and a folder have one name, the server's keeps it and the other gets a number.
 - Links, pipes and other drives inside the folder are left alone, and nothing is written through a link. Files of the moment are not synced: `.part`, `.crdownload`, `.swp`, `.~lock.…#`, `~$…`, `.nfs…`, `.Trash-…`.
@@ -83,7 +84,8 @@ Good to know:
 - A file that is written all the time, such as a disk of a virtual machine, is reported as `changed-meanwhile`. Where a large file goes in pieces (Nextcloud), it is never put together from two versions. Elsewhere, and for a small file, a half written version may be sent; the next sync sends it again.
 - On a disk that takes `Readme` and `readme` for one name (FAT, exFAT, many network folders) only one of them can be here. The other is reported as `unusable-name` and stays as it is on the server. Tried with a stand-in for such a disk (`--features pretend-fat`), not yet on a real one.
 - `ManyRemovals` also comes when nearly all files have other contents on the server: all of five or more, or more than half and at least twenty. `Answer::Remove` takes the server's, `Answer::Restore` sends the ones here over them. Both hold for the versions of the question and no later ones. The other way there is no question: many files changed here at once are sent.
-- On a plain WebDAV server every folder is listed at each sync, and a file that was sent is read back once: such a server does not say what its version is.
+- On a plain WebDAV server every folder is listed at each sync, and a file that was sent is read back once: such a server does not say what its version is. If a server gives no tags at all, every file is fetched at each sync and an edit made here is not sent (`no-versions`): nobody could tell what it would replace. A server that gives two versions one tag is believed.
+- A copy of a file that lies more than some thousand letters deep is kept without its folders.
 - Nextcloud's end-to-end encrypted folders are left alone (`encrypted`).
 
 `docs/file-sync.md` in this repository has the plan and what was found out about servers.
