@@ -1224,10 +1224,12 @@ impl Run<'_> {
                     _ => None,
                 },
             };
-            let Some(stamp) = found else { return Ok(false) };
-            self.count_on()?;
-            self.set(&step.path, step.node, entry.id.clone(), What::File { hash, stamp, etag, seen: true });
-            return Ok(true);
+            // Else it was changed since: see below.
+            if let Some(stamp) = found {
+                self.count_on()?;
+                self.set(&step.path, step.node, entry.id.clone(), What::File { hash, stamp, etag, seen: true });
+                return Ok(true);
+            }
         }
         // The server still has the version from before, under a new tag or
         // under the first one it tells of. So only this side changed, by an

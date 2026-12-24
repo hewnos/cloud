@@ -2995,6 +2995,8 @@ fn the_other_way_to_write_it_below_the_top() {
         data.lock().unwrap().log.clear();
         let report = a.sync();
         println!("{:?} {:?}", report.problems, data.lock().unwrap().log);
+        // Seen before anything is sent.
+        assert!(!data.lock().unwrap().log.iter().any(|l| l.starts_with("PUT")));
         assert_eq!(report.problems, [Problem { file: "x/the\u{301}".into(), reason: ProblemReason::UnusableName }]);
     }
 }
@@ -3125,7 +3127,117 @@ fn a_folders_removal_answered_207() {
     a.sync();
     data.lock().unwrap().refuses = Some(("DELETE empty".into(), 207));
     fs::remove_dir(a.file("empty")).unwrap();
-    a.sync();
+    // It comes back at once: the server does not let it go.
     a.sync();
     assert!(data.lock().unwrap().all().contains_key("empty") && a.file("empty").is_dir(), "gone here only, and not said");
+}
+
+/// As `renamed_to_a_name_that_is_left_alone`, but copied there and removed
+/// here, as between two disks: only the contents tell that it is the same.
+/// A day later a program saves it anew, and then not even they do.
+#[cfg(not(feature = "pretend-fat"))]
+#[test]
+fn copied_to_a_name_that_does_not_get_there() {
+    for (case, to) in [("refused", "the\\sis"), ("other accent", "the\u{301}"), ("cannot be looked at", "b")] {
+        let (data, a) = start(&["thesis", "th\u{e9}", "k1", "k2", "k3", "k4"]);
+        a.sync();
+        a.sync();
+        match case {
+            "refused" => data.lock().unwrap().bad_name = Some("\\"),
+            "cannot be looked at" => {
+                data.lock().unwrap().put("b", b"another");
+                data.lock().unwrap().broken = Some("b".into());
+            }
+            _ => {}
+        }
+        fs::copy(a.file("thesis"), a.file(to)).unwrap();
+        fs::remove_file(a.file("thesis")).unwrap();
+        a.sync();
+        assert_eq!(there(&data, "thesis").as_deref(), Some("first thesis"), "{case}");
+        // Saved as many programs do it: another file under the same name.
+        fs::write(a.base.join("saved"), "one more line").unwrap();
+        fs::rename(a.base.join("saved"), a.file(to)).unwrap();
+        for _ in 0..2 {
+            a.sync();
+            assert_eq!(there(&data, "thesis").as_deref(), Some("first thesis"), "{case}, saved anew");
+        }
+        // With a name that can be there all is well.
+        data.lock().unwrap().broken = None;
+        fs::rename(a.file(to), a.file("the sis")).unwrap();
+        (0..2).for_each(|_| drop(a.sync()));
+        quiet(&data, &a);
+        assert_eq!((there(&data, "thesis"), there(&data, "the sis").as_deref()), (None, Some("one more line")), "{case}");
+    }
+}
+
+/// "Keep mine" was said, but the server went away before it was done. The
+/// versions here may still be the only good ones when syncing is stopped.
+#[test]
+fn stopping_before_mine_was_sent() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let (data, a) = start(&names);
+    a.sync();
+    a.sync();
+    names.iter().for_each(|n| data.lock().unwrap().put(n, b"bad"));
+    assert!(a.sync_with(Answer::None).is_err());
+    data.lock().unwrap().requests_left = Some(1);
+    assert!(a.sync_with(Answer::Restore { side: HERE }).is_err());
+    assert_eq!(stop_syncing(&a.folder(), &a.state(), false).unwrap(), names);
+}
+
+/// A server without numbers writes a folder's name in the other way, while
+/// half of a file in it is here.
+#[test]
+fn a_half_file_in_a_folder_that_is_written_anew() {
+    let (data, a) = with_pieces(&["Cafe\u{301}/small", "k1", "k2", "k3", "k4"]);
+    data.lock().unwrap().plain = true;
+    a.sync();
+    data.lock().unwrap().put("Cafe\u{301}/large", large(6000, 1).as_bytes());
+    data.lock().unwrap().cuts = Some((2500, 1));
+    let _ = a.sync_with(Answer::None);
+    assert_eq!(a.hidden().len(), 1);
+    data.lock().unwrap().shift("Cafe\u{301}", "Caf\u{e9}");
+    data.lock().unwrap().log.clear();
+    (0..2).for_each(|_| drop(a.sync()));
+    assert_eq!((a.hidden(), a.read("Caf\u{e9}/large")), (Vec::<String>::new(), large(6000, 1)));
+    assert!(data.lock().unwrap().log.contains(&"from 2500".to_owned()), "begun anew");
+    quiet(&data, &a);
+}
+
+/// The server gives a file a new tag and the same contents. In the moment it
+/// is fetched the file is edited here: that is an edit and no conflict.
+#[test]
+fn edited_while_the_same_comes_again() {
+    let (data, a) = start(&["log", "k"]);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().put("log", b"first log");
+    let path = a.file("log");
+    data.lock().unwrap().hook = Some(("GET log".into(), Box::new(move |_| fs::write(path, "first LOG").unwrap())));
+    (0..2).for_each(|_| drop(a.sync()));
+    assert_eq!((there(&data, "log").as_deref(), a.read("log").as_str(), a.kept("conflicts").len()), (Some("first LOG"), "first LOG", 0));
+    quiet(&data, &a);
+}
+
+/// A file changed on the server, but the tag of its folder did not. An edit
+/// here is refused, and then the folder is looked at all the same.
+#[test]
+fn a_change_the_folders_tag_does_not_tell() {
+    let (data, a) = start(&["x/a", "k"]);
+    a.sync();
+    a.sync();
+    {
+        let mut d = data.lock().unwrap();
+        let folders: Vec<(String, u64)> = d.things.iter().filter_map(|(p, t)| if let Thing::Folder(n) = t { Some((p.clone(), *n)) } else { None }).collect();
+        d.put("x/a", b"theirs");
+        for (path, n) in folders {
+            d.things.insert(path, Thing::Folder(n));
+        }
+    }
+    a.write("x/a", "mine");
+    let report = a.sync();
+    assert_eq!((report.problems, report.conflicts.len()), (vec![], 1));
+    assert_eq!((a.read("x/a").as_str(), a.kept("conflicts").into_values().collect::<Vec<_>>()), ("theirs", vec!["mine".to_owned()]));
+    a.sync();
+    quiet(&data, &a);
 }
