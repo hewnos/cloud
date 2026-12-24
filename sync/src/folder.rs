@@ -1811,6 +1811,10 @@ impl Run<'_> {
             }
             return Ok(());
         };
+        if known.uid.is_none() && hash != known.hash && self.has_just_moved(&known.file, hash) {
+            self.problem(known.file, ProblemReason::ChangedMeanwhile, anew.then_some(name));
+            return Ok(());
+        }
         // The file may be another item's that was not asked for: `give_back`.
         // (Not so if it has no UID: then every edit of a contact without one
         // would wait while a server cannot give out some items.)
@@ -1834,12 +1838,15 @@ impl Run<'_> {
         self.sent(name, known.file, (hash, &data), result, anew, again)
     }
 
+    /// Whether a known item was renamed to this file since the run looked.
+    /// The next run sees which one it is.
+    fn has_just_moved(&self, file: &str, hash: Hash) -> bool {
+        self.state.items.values().any(|known| known.hash == hash && known.file != file && matches!(self.place.look(&known.file), Ok(Look::Missing)))
+    }
+
     fn send_new(&mut self, file: &str, again: &mut Vec<String>) -> Result<()> {
         let Some((data, hash)) = self.sendable(file)? else { return Ok(()) };
-        // A known item was renamed to this since the run looked. The next run
-        // sees that it is no new one.
-        let moved = |known: &Known| known.hash == hash && known.file != file && matches!(self.place.look(&known.file), Ok(Look::Missing));
-        if self.state.items.values().any(moved) {
+        if self.has_just_moved(file, hash) {
             self.problem(file.to_owned(), ProblemReason::ChangedMeanwhile, None);
             return Ok(());
         }
