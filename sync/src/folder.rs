@@ -325,8 +325,9 @@ struct State {
     /// Items whose edits wait because the server may have them under another
     /// name, and since when.
     waits: BTreeMap<String, u64>,
-    /// So much was added to these waits at the start of this run. Not saved.
-    counted: u64,
+    /// Seconds in which the server was looked at, and when it was last. The
+    /// two maps above hold the first of these.
+    looking: (u64, u64),
 }
 
 /// Syncs `folder` with `collection` once. The state goes to `state`, a file
@@ -344,11 +345,8 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), looked: false, no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
-    if !run.looked {
-        run.state.looked_at_nothing();
-    }
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
     // What was done so far is kept, whatever stopped the rest.
@@ -845,8 +843,6 @@ struct Run<'a> {
     /// Items of which nobody knows in this run whether the server has them.
     /// They look as if nothing was to be done.
     unsure: HashSet<String>,
-    /// The server was asked, and no question is open.
-    looked: bool,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
     /// The server failed over many items in a row: the rest was left.
@@ -889,7 +885,7 @@ impl Run<'_> {
             }
         }
         self.question(&plan, answer, &listing)?;
-        self.looked = true;
+        self.state.look(seconds());
         self.pending = plan.iter().filter(|step| step.here != Here::Gone).map(|step| &step.name).chain(&self.unsure).cloned().collect();
 
         // Files that hold several items, with what is in them.
@@ -1009,8 +1005,7 @@ impl Run<'_> {
 
     /// Reads what the server has where this run will write or remove.
     fn look_at_theirs(&mut self, over: &[String]) -> Result<()> {
-        // As at the start of the run: see `look_at_clock`.
-        let now = self.state.clock.1;
+        let now = self.state.looking.0;
         let (theirs, unread) = self.peek(over)?;
         self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
         let mut before = std::mem::take(&mut self.state.unread);
@@ -1021,8 +1016,7 @@ impl Run<'_> {
                     self.state.unread.insert(name.clone(), *before);
                 }
             } else {
-                // A time still to come is from a clock that was wrong.
-                since = before.get(name).copied().filter(|since| *since <= now).unwrap_or(now);
+                since = before.get(name).copied().unwrap_or(now);
                 self.state.unread.insert(name.clone(), since);
                 if !unread.failed.contains(name) {
                     // Left out without a word: gone, or not given out. The
@@ -1030,12 +1024,12 @@ impl Run<'_> {
                     self.state.last_whole_list = LIST_WANTED;
                 }
             }
-            if now.saturating_sub(since) <= WEEK {
+            if self.state.is_early(since) {
                 self.unreadable.insert(name.clone());
             }
         }
         // Those that took another way this time wait on.
-        before.retain(|name, _| self.pending.contains(name) && !over.contains(name));
+        before.retain(|name, _| self.pending.contains(name) && self.state.items.contains_key(name) && !over.contains(name));
         self.state.unread.append(&mut before);
         // As in `receive`: not about single items any more.
         if let Some(e) = unread.gave_up {
@@ -1805,10 +1799,9 @@ impl Run<'_> {
     /// Whether an edit can wait until it is clear what the server has. Not
     /// for ever: after a week two copies are better than one on one disk.
     fn may_wait(&mut self, name: &str) -> bool {
-        // As at the start of the run: see `look_at_clock`.
-        let now = self.state.clock.1;
+        let now = self.state.looking.0;
         let since = *self.state.waits.entry(name.to_owned()).or_insert(now);
-        now.saturating_sub(since) <= WEEK
+        self.state.is_early(since)
     }
 
     /// Sends a known file. `anew`: the item is no longer on the server.
@@ -2277,26 +2270,19 @@ pub(crate) fn clock_after((since, last): (u64, u64), now: u64) -> (u64, u64) {
 
 impl State {
     fn look_at_clock(&mut self, now: u64) {
-        let last = self.clock.1;
-        let passed = now.checked_sub(last);
         self.clock = clock_after(self.clock, now);
-        // What waits for a week waits for a week of looking. Of the time
-        // between two runs a day counts at most: the computer was off, or
-        // its clock was wrong. What was waited before still counts.
-        let counts = passed.map_or(0, |passed| passed.min(DAY));
-        for since in self.waits.values_mut().chain(self.unread.values_mut()) {
-            *since = now.saturating_sub(last.saturating_sub(*since) + counts);
-        }
-        self.counted = counts;
     }
 
-    /// The run did not get to look at anything: the time before it does not
-    /// count.
-    fn looked_at_nothing(&mut self) {
-        for since in self.waits.values_mut().chain(self.unread.values_mut()) {
-            *since += self.counted;
-        }
-        self.counted = 0;
+    /// A run looks at the server. Between two that do a day counts at most:
+    /// the computer was off, or its clock was wrong.
+    fn look(&mut self, now: u64) {
+        let (looking, last) = self.looking;
+        self.looking = (looking + now.saturating_sub(last).min(DAY), now);
+    }
+
+    /// Whether a week of looking has not passed since then.
+    fn is_early(&self, since: u64) -> bool {
+        self.looking.0.saturating_sub(since) < WEEK
     }
 
     fn removed(&mut self, side: Side) -> &mut Removed {
@@ -2332,7 +2318,7 @@ impl State {
             copies_dropped: None,
             unread: BTreeMap::new(),
             waits: BTreeMap::new(),
-            counted: 0,
+            looking: (0, 0),
         }
     }
 
@@ -2364,7 +2350,10 @@ impl State {
         state.last_success = json["last_success"].as_u64();
         state.copies_dropped = json["copies_dropped"].as_u64();
         let times = |what: &str| json[what].as_object().into_iter().flatten().filter_map(|(name, since)| Some((name.clone(), since.as_u64()?))).collect();
+        state.looking = (json["looking"]["seconds"].as_u64().unwrap_or(0), json["looking"]["last"].as_u64().unwrap_or(0));
         (state.unread, state.waits) = (times("unread"), times("waits"));
+        // Older states have times of the day there: they begin anew.
+        state.unread.values_mut().chain(state.waits.values_mut()).for_each(|since| *since = (*since).min(state.looking.0));
         state.clock = (json["clock"]["since"].as_u64().unwrap_or(0), json["clock"]["last"].as_u64().unwrap_or(0));
         state.last_error = text(&json["last_error"]["code"]).zip(json["last_error"]["at"].as_u64());
         let asked = &json["question"];
@@ -2451,6 +2440,7 @@ impl State {
             "copies_dropped": self.copies_dropped,
             "unread": self.unread,
             "waits": self.waits,
+            "looking": { "seconds": self.looking.0, "last": self.looking.1 },
             "last_error": error,
             "question": question,
             "problems": problems,
@@ -2471,31 +2461,26 @@ mod tests {
     #[test]
     fn what_counts_as_waited() {
         let start = 1_800_000_000;
-        // Days from one run to the next, and the days waited after the last.
+        let day = DAY as f64;
+        // Days from one look to the next, and the days waited after the last.
         for (gaps, waited) in [(&[1.0, 1.0, 0.5][..], 2.5), (&[30.0], 1.0), (&[10.0], 1.0), (&[3.0, -20.0, 0.5], 1.5), (&[20.0, 0.25, 20.0, 0.25], 2.5), (&[-400.0, 400.0], 1.0)] {
             let mut state = State::new(Path::new("/nowhere"), "");
-            state.look_at_clock(start);
-            for times in [&mut state.waits, &mut state.unread] {
-                times.insert("a".into(), start);
-                // From a clock that was wrong.
-                times.insert("b".into(), start + 5 * DAY);
-            }
-            let mut now = start;
+            state.look(start);
+            let (since, mut now) = (state.looking.0, start);
             for gap in gaps {
-                now = now.checked_add_signed((gap * DAY as f64) as i64).unwrap();
-                state.look_at_clock(now);
+                now = now.checked_add_signed((gap * day) as i64).unwrap();
+                state.look(now);
             }
-            for times in [&state.waits, &state.unread] {
-                assert_eq!((now - times["a"], now - times["b"]), ((waited * DAY as f64) as u64, (waited * DAY as f64) as u64), "{gaps:?}");
-            }
-            // A run that looks at nothing adds nothing.
-            let before = now - state.waits["a"];
-            now += DAY / 2;
-            state.look_at_clock(now);
-            assert_eq!(now - state.waits["a"], before + DAY / 2);
-            state.looked_at_nothing();
-            assert_eq!((now - state.waits["a"], now - state.unread["b"]), (before, before));
+            assert_eq!(state.looking.0 - since, (waited * day) as u64, "{gaps:?}");
         }
+        let mut state = State::new(Path::new("/nowhere"), "");
+        state.look(start);
+        let since = state.looking.0;
+        for days in 1..=7 {
+            assert!(state.is_early(since), "{days}");
+            state.look(start + days * DAY);
+        }
+        assert!(!state.is_early(since));
     }
 
     /// Each time others come first, or the same would wait for ever.

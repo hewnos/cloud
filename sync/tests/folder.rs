@@ -4369,14 +4369,12 @@ fn r7_sent_unnoticed_and_moved_over_another() {
 
 fn all_there(data: &Shared) -> usize { data.lock().unwrap().items.len() }
 fn days_pass(a: &Computer, days: u64) {
-    a.change_state(|state| {
-        for what in ["unread", "waits"] {
-            for since in state[what].as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
-                *since = (since.as_u64().unwrap() - days * 86_400).into();
-            }
-        }
-        state["clock"]["since"] = (state["clock"]["since"].as_u64().unwrap() - days * 86_400).into();
-    });
+    a.change_state(|state| state["looking"]["seconds"] = (state["looking"]["seconds"].as_u64().unwrap() + days * 86_400).into());
+}
+
+/// As if the last look at the server had been so many days ago.
+fn off_for(a: &Computer, days: u64) {
+    a.change_state(|state| state["looking"]["last"] = (state["looking"]["last"].as_u64().unwrap() - days * 86_400).into());
 }
 
 /// The server gives a known item another UID and changes nothing else, while
@@ -5460,7 +5458,7 @@ fn r11_a_week_is_not_begun_anew() {
 }
 
 /// Sent after a week, and still never seen there: the next copy has a week
-/// of its own. After a jump of the clock a week begins anew.
+/// of its own. A computer that was off waits all the same.
 #[test]
 fn r11_one_copy_a_week() {
     let (data, a, _) = start(30);
@@ -5471,11 +5469,7 @@ fn r11_one_copy_a_week() {
     a.write("e5.ics", &event("e5", "mine"));
     let _ = a.sync_with(Answer::None);
     // The computer was off for a month.
-    a.change_state(|state| {
-        for (what, which) in [("clock", "since"), ("clock", "last"), ("waits", "e5.ics")] {
-            state[what][which] = (state[what][which].as_u64().unwrap() - 30 * 86_400).into();
-        }
-    });
+    off_for(&a, 30);
     let _ = a.sync_with(Answer::None);
     assert_eq!(mine_there(&data), 0, "sent after one look");
     days_pass(&a, 8);
@@ -5499,11 +5493,7 @@ fn r11_off_for_a_month() {
     data.lock().unwrap().poison = Some("e0.ics".into());
     a.write("e0.ics", &event("e0", "mine"));
     a.sync();
-    a.change_state(|state| {
-        for (what, which) in [("clock", "since"), ("clock", "last"), ("unread", "e0.ics")] {
-            state[what][which] = (state[what][which].as_u64().unwrap() - 30 * 86_400).into();
-        }
-    });
+    off_for(&a, 30);
     a.sync();
     assert_eq!(mine_there(&data), 0);
     days_pass(&a, 8);
@@ -5628,7 +5618,13 @@ fn r12_put_back_holds_until_it_is_done() {
     assert_eq!(a.sync(), nothing());
 }
 
-/// Eight days on, but the server was never reached: an edit does not go
+fn looked(a: &Computer) -> u64 {
+    let mut seconds = 0;
+    a.change_state(|state| seconds = state["looking"]["seconds"].as_u64().unwrap());
+    seconds
+}
+
+/// Nine days on, but the server was never reached: an edit does not go
 /// after a single look.
 #[test]
 fn r13_only_looking_counts() {
@@ -5639,26 +5635,62 @@ fn r13_only_looking_counts() {
     data.lock().unwrap().delete("e5.ics");
     a.write("e5.ics", &event("e5", "mine"));
     let _ = a.sync_with(Answer::None);
-    let a_day_later = || a.change_state(|state| {
-        for (what, which) in [("clock", "since"), ("clock", "last"), ("waits", "e5.ics")] {
-            state[what][which] = (state[what][which].as_u64().unwrap() - 86_400).into();
-        }
-    });
     for _ in 0..9 {
-        a_day_later();
+        off_for(&a, 1);
         data.lock().unwrap().requests_left = Some(0);
         assert!(a.sync_with(Answer::None).is_err());
     }
+    // A try that fails takes nothing away either: a day has passed since the
+    // last look.
+    let before = looked(&a);
     data.lock().unwrap().requests_left = None;
     let _ = a.sync_with(Answer::None);
-    assert_eq!(mine_there(&data), 0);
+    assert_eq!((mine_there(&data), looked(&a) - before), (0, 86_400));
     // With a look each day it does go.
     let mut days = 0;
     while mine_there(&data) == 0 {
-        a_day_later();
+        off_for(&a, 1);
         let _ = a.sync_with(Answer::None);
         days += 1;
         assert!(days < 12, "never sent");
     }
-    assert!(days >= 7, "after {days} days");
+    assert_eq!(days, 6, "after the one above");
+}
+
+/// A state from before there was a count of looking has times of the day
+/// there, or nothing. The week begins anew then, and it ends.
+#[test]
+fn r14_a_state_from_before_the_count() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().poison = Some("e0.ics".into());
+    a.write("e0.ics", &event("e0", "mine"));
+    a.sync();
+    a.change_state(|state| {
+        let state = state.as_object_mut().unwrap();
+        state.remove("looking");
+        state.remove("waits");
+        state["unread"]["e0.ics"] = 1_700_000_000.into();
+    });
+    a.sync();
+    assert_eq!(mine_there(&data), 0);
+    days_pass(&a, 8);
+    a.sync();
+    assert_eq!(mine_there(&data), 1);
+}
+
+/// A sync that stops at a question has not looked at single items.
+#[test]
+fn r14_a_question_does_not_count() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    let before = looked(&a);
+    (0..8).for_each(|i| data.lock().unwrap().delete(&format!("e{i}.ics")));
+    off_for(&a, 3);
+    assert!(matches!(a.sync_with(Answer::None), Err(Error::ManyRemovals { .. })));
+    assert_eq!(looked(&a), before);
+    a.sync_with(Answer::Remove { side: Side::ThisComputer }).unwrap();
+    assert_eq!(looked(&a), before + 86_400);
 }
