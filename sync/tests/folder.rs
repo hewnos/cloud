@@ -67,6 +67,8 @@ struct Data {
     /// every change changes a line of the item and gives no tag.
     stamps: bool,
     requests: u32,
+    /// How often it did that.
+    puts: u32,
     /// The poisoned items fail only when their contents are asked for.
     poison_contents: bool,
     /// Does what the nth request from now asks and loses the answer.
@@ -233,7 +235,10 @@ fn one(stream: TcpStream, data: &mut Data) {
         "PUT" if data.never_matches && header("if-match").is_some() => (412, String::new(), String::new()),
         "PUT" if data.one_uid && !uid_of(&body).is_empty() && data.items.iter().any(|(n, i)| *n != name && uid_of(&i.1) == uid_of(&body)) => (409, String::new(), String::new()),
         "PUT" if data.fixed_uid && data.items.get(&name).is_some_and(|i| uid_of(&i.1) != uid_of(&body)) => (409, String::new(), String::new()),
-        "PUT" if data.swallows_with_tag => (201, "ETag: \"9999\"\r\n".into(), String::new()),
+        "PUT" if data.swallows_with_tag => {
+            data.puts += 1;
+            (201, "ETag: \"9999\"\r\n".into(), String::new())
+        }
         "PUT" if data.own_names && tag.is_none() => {
             let own = format!("srv{}.{}", data.count + 1, name.rsplit('.').next().unwrap());
             data.put(&own, &body);
@@ -354,7 +359,7 @@ impl Computer {
         }
     }
 
-    fn change_state(&self, change: impl Fn(&mut serde_json::Value)) {
+    fn change_state(&self, mut change: impl FnMut(&mut serde_json::Value)) {
         let mut state = serde_json::from_slice(&fs::read(self.state()).unwrap()).unwrap();
         change(&mut state);
         fs::write(self.state(), state.to_string()).unwrap();
@@ -4073,11 +4078,7 @@ fn r7_a_broken_item_goes_after_a_week() {
     fs::remove_file(a.file("e0.ics")).unwrap();
     a.write("e1.ics", &event("e1", "mended"));
     let as_before = |data: &Shared| data.lock().unwrap().items.contains_key("e0.ics") && !data.lock().unwrap().items["e1.ics"].1.contains("mended");
-    let wait = |days: u64| a.change_state(|state| {
-        for since in state["unread"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
-            *since = (since.as_u64().unwrap() - days * 86_400).into();
-        }
-    });
+    let wait = |days: u64| days_pass(&a, days);
     for _ in 0..6 {
         assert_eq!(a.sync().problems.len(), 2);
         assert!(as_before(&data));
@@ -4272,11 +4273,7 @@ fn r7_many_broken_items_go_after_a_week() {
     names[..14].iter().for_each(|n| a.write(n, &a.text(n).replace("first", "mended")));
     for _ in 0..11 {
         let _ = a.sync_with(Answer::None);
-        a.change_state(|state| {
-            for since in state["unread"].as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
-                *since = (since.as_u64().unwrap() - 86_400).into();
-            }
-        });
+        days_pass(&a, 1);
     }
     let mended = data.lock().unwrap().items.values().filter(|i| i.1.contains("mended")).count();
     assert_eq!(mended, 14);
@@ -4338,6 +4335,7 @@ fn days_pass(a: &Computer, days: u64) {
                 *since = (since.as_u64().unwrap() - days * 86_400).into();
             }
         }
+        state["clock"]["since"] = (state["clock"]["since"].as_u64().unwrap() - days * 86_400).into();
     });
 }
 
@@ -5366,4 +5364,168 @@ fn r10_waits_for_a_week() {
     a.write("e5.ics", &event("e5", "mine, again"));
     let _ = a.sync_with(Answer::None);
     assert_eq!(mine_there(&data), 0);
+}
+
+/// Contacts or appointments the server fails for, whatever it is asked.
+fn broken_for_good(data: &Shared, count: usize, contents_only: bool) {
+    let mut d = data.lock().unwrap();
+    d.poison_contents = contents_only;
+    for i in 0..count {
+        let name = format!("b{i}.ics");
+        d.put(&name, &event(&format!("b{i}"), "first"));
+        d.poisons.push(name);
+    }
+}
+
+fn since(a: &Computer, what: &str, name: &str) -> Option<u64> {
+    let mut found = None;
+    a.change_state(|state| found = state[what][name].as_u64());
+    found
+}
+
+/// The server fails for tags as well, so in some runs nobody gets to ask for
+/// the waiting item at all. Its week goes on all the same.
+#[test]
+fn r11_a_week_is_not_begun_anew() {
+    let (data, a, _) = start(30);
+    a.sync();
+    a.sync();
+    // So many that never all are asked for.
+    broken_for_good(&data, 25, false);
+    data.lock().unwrap().delete("e5.ics");
+    a.write("e5.ics", &event("e5", "mine"));
+    let (mut begun, mut unread) = (None, None);
+    for _ in 0..25 {
+        let _ = a.sync_with(Answer::None);
+        assert_eq!(mine_there(&data), 0);
+        for (what, begun) in [("waits", &mut begun), ("unread", &mut unread)] {
+            match (*begun, since(&a, what, "e5.ics")) {
+                (None, now) => *begun = now,
+                (then, now) => assert_eq!(then, now, "{what} begun anew"),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+    }
+    // It took both ways.
+    assert!(begun.is_some() && unread.is_some());
+    days_pass(&a, 8);
+    for _ in 0..20 {
+        let _ = a.sync_with(Answer::None);
+        if mine_there(&data) == 1 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1050));
+    }
+    panic!("never sent");
+}
+
+/// Sent after a week, and still never seen there: the next copy has a week
+/// of its own. After a jump of the clock a week begins anew.
+#[test]
+fn r11_one_copy_a_week() {
+    let (data, a, _) = start(30);
+    a.sync();
+    a.sync();
+    broken_for_good(&data, 12, true);
+    data.lock().unwrap().delete("e5.ics");
+    a.write("e5.ics", &event("e5", "mine"));
+    let _ = a.sync_with(Answer::None);
+    // The computer was off for a month.
+    a.change_state(|state| {
+        for (what, which) in [("clock", "since"), ("clock", "last"), ("waits", "e5.ics")] {
+            state[what][which] = (state[what][which].as_u64().unwrap() - 30 * 86_400).into();
+        }
+    });
+    let _ = a.sync_with(Answer::None);
+    assert_eq!(mine_there(&data), 0, "sent after one look");
+    days_pass(&a, 8);
+    // It takes it and never has it.
+    data.lock().unwrap().swallows_with_tag = true;
+    let puts = || data.lock().unwrap().puts;
+    let before = puts();
+    for _ in 0..5 {
+        let _ = a.sync_with(Answer::None);
+    }
+    assert_eq!(puts() - before, 1);
+}
+
+/// An item that cannot be read is not replaced after one more look, only
+/// because the computer was off for a month.
+#[test]
+fn r11_off_for_a_month() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    data.lock().unwrap().poison = Some("e0.ics".into());
+    a.write("e0.ics", &event("e0", "mine"));
+    a.sync();
+    a.change_state(|state| {
+        for (what, which) in [("clock", "since"), ("clock", "last"), ("unread", "e0.ics")] {
+            state[what][which] = (state[what][which].as_u64().unwrap() - 30 * 86_400).into();
+        }
+    });
+    a.sync();
+    assert_eq!(mine_there(&data), 0);
+    days_pass(&a, 8);
+    a.sync();
+    assert_eq!(mine_there(&data), 1);
+}
+
+/// A contact without a UID got one here while the run did not get to all
+/// that is new there: it may be another one's file. After a week it goes.
+#[test]
+fn r11_a_uid_added_here_waits_for_a_week() {
+    let (data, a) = contacts();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        data.lock().unwrap().put(&format!("{name}.vcf"), &card(None, name));
+    }
+    a.sync();
+    a.sync();
+    {
+        let mut d = data.lock().unwrap();
+        d.poison_contents = true;
+        for i in 0..12 {
+            let name = format!("b{i}.vcf");
+            d.put(&name, &card(None, &format!("b{i}")));
+            d.poisons.push(name);
+        }
+    }
+    a.write("c.vcf", &card(Some("c"), "with a UID"));
+    let there = || data.lock().unwrap().items["c.vcf"].1.contains("with a UID");
+    let _ = a.sync_with(Answer::None);
+    assert!(!there() && since(&a, "waits", "c.vcf").is_some());
+    // Without the edit nothing waits.
+    a.write("c.vcf", &card(None, "c"));
+    let _ = a.sync_with(Answer::None);
+    assert_eq!(since(&a, "waits", "c.vcf"), None);
+    a.write("c.vcf", &card(Some("c"), "with a UID"));
+    let _ = a.sync_with(Answer::None);
+    days_pass(&a, 8);
+    let _ = a.sync_with(Answer::None);
+    assert!(there());
+}
+
+/// An item failed before. Now the server calls it removed and leaves it out
+/// of its answer, but has it in the list.
+#[test]
+fn r11_called_removed_and_left_out() {
+    let (data, a, _) = start(10);
+    a.sync();
+    a.sync();
+    {
+        let mut d = data.lock().unwrap();
+        d.put("e5.ics", &event("e5", "second"));
+        d.poison = Some("e5.ics".into());
+    }
+    let _ = a.sync_with(Answer::None);
+    {
+        let mut d = data.lock().unwrap();
+        d.poison = None;
+        d.lies = true;
+        d.put("e5.ics", &event("e5", "third"));
+        d.omits = vec!["e5.ics".into()];
+    }
+    let report = a.sync();
+    assert_eq!(report.removed_here, [""; 0]);
+    assert!(a.file("e5.ics").exists());
 }

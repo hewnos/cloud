@@ -321,7 +321,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), waited: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -780,8 +780,8 @@ struct Run<'a> {
     unread: bool,
     /// Items this run gave up on before it knew which they are.
     not_asked: HashSet<String>,
-    /// Items whose edits wait in this run.
-    waited: HashSet<String>,
+    /// Items with something to be done, but for those removed here.
+    pending: HashSet<String>,
     /// The server is full. Everything but sending goes on.
     no_room: bool,
     /// The server failed over many items in a row: the rest was left.
@@ -823,6 +823,7 @@ impl Run<'_> {
             }
         }
         self.question(&plan, answer, &listing)?;
+        self.pending = plan.iter().filter(|step| step.here != Here::Gone).map(|step| step.name.clone()).collect();
 
         // Files that hold several items, with what is in them.
         let together: HashMap<String, String> = files.iter().filter_map(|(f, c)| Some((f, c.as_ref().ok()?))).filter(|(_, c)| c.uids.len() > 1).flat_map(|(f, c)| c.uids.iter().map(|u| (u.clone(), f.clone()))).collect();
@@ -922,7 +923,9 @@ impl Run<'_> {
                 self.problem(file, ProblemReason::ChangedMeanwhile, Some(name));
             }
         }
-        self.state.waits.retain(|name, _| self.waited.contains(name));
+        // Also of those that took another way this time: a wait goes on until
+        // the edit is sent.
+        self.state.waits.retain(|name, _| self.pending.contains(name));
         self.state.token = listing.token;
         self.state.left = std::mem::take(&mut self.left);
         if listing.whole && self.state.last_whole_list != LIST_WANTED {
@@ -942,7 +945,8 @@ impl Run<'_> {
         let now = seconds();
         let (theirs, unread) = self.peek(over)?;
         self.theirs = theirs.into_iter().map(|item| (item.name.clone(), item)).collect();
-        let before = std::mem::take(&mut self.state.unread);
+        let mut before = std::mem::take(&mut self.state.unread);
+        let steady = self.state.clock.0;
         for name in over.iter().filter(|name| !self.theirs.contains_key(*name)) {
             let mut since = now;
             if unread.not_asked.contains(name) {
@@ -951,7 +955,7 @@ impl Run<'_> {
                 }
             } else {
                 // A time still to come is from a clock that was wrong.
-                since = before.get(name).copied().filter(|since| *since <= now).unwrap_or(now);
+                since = before.get(name).copied().filter(|since| *since <= now).map_or(now, |since| since.max(steady));
                 self.state.unread.insert(name.clone(), since);
                 if !unread.failed.contains(name) {
                     // Left out without a word: gone, or not given out. The
@@ -963,6 +967,9 @@ impl Run<'_> {
                 self.unreadable.insert(name.clone());
             }
         }
+        // Those that took another way this time wait on.
+        before.retain(|name, _| self.pending.contains(name) && !over.contains(name));
+        self.state.unread.append(&mut before);
         // As in `receive`: not about single items any more.
         if let Some(e) = unread.gave_up {
             self.trouble = Some(e);
@@ -1707,9 +1714,9 @@ impl Run<'_> {
     fn may_wait(&mut self, name: &str) -> bool {
         let now = seconds();
         let since = self.state.waits.entry(name.to_owned()).or_insert(now);
-        // A time still to come is from a clock that was wrong.
-        *since = (*since).min(now);
-        self.waited.insert(name.to_owned());
+        // A time still to come is from a clock that was wrong, and one from
+        // before the clock jumped says nothing.
+        *since = (*since).max(self.state.clock.0).min(now);
         now - *since <= WEEK
     }
 
@@ -1800,6 +1807,7 @@ impl Run<'_> {
                 let before = old.map(|k| k.hash).filter(|_| !anew);
                 let tries = old.filter(|k| anew && !k.seen && k.hash == hash).map_or(1, |k| k.tries.saturating_add(1));
                 self.just_sent.insert(name.to_owned());
+                self.state.waits.remove(name);
                 self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash, uid, mine: true, seen: false, decided: None, before, tries, tried: seconds() });
                 self.report.sent.push(file);
                 self.done()
@@ -1922,6 +1930,7 @@ impl Run<'_> {
         if let Some(known) = self.state.items.remove(name) {
             self.files.remove(&known.file);
         }
+        self.state.waits.remove(name);
         self.done()
     }
 
