@@ -19,6 +19,7 @@
 //! A browser that says it does not want to be tracked (Global Privacy
 //! Control or Do Not Track) is not counted at all.
 
+mod outward;
 pub mod places;
 
 use std::time::Duration;
@@ -152,7 +153,7 @@ pub fn fields(view: &View, site: u32, token: Option<&str>) -> Vec<(&'static str,
 
 /// Passes one page view on. Errors are for the journal; nothing is tried again.
 pub fn send(service: &str, site: u32, token: Option<&str>, view: &View) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).redirects(0).build();
+    let agent = outward::agent().timeout(Duration::from_secs(6)).redirects(0).build();
     let f = fields(view, site, token);
     let pairs: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
     // The browser's description also goes as the request's own, which is what the service reads to leave out robots.

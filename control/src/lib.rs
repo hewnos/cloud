@@ -5,6 +5,7 @@
 //! accounts an owner has put in the list get in; everyone else can ask.
 //! Pages are plain HTML made here, with no scripts.
 
+mod outward;
 pub mod pages;
 pub mod people;
 pub mod reports;
@@ -241,7 +242,7 @@ impl Service {
             .map(|(name, address)| {
                 thread::spawn(move || {
                     let started = std::time::Instant::now();
-                    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).redirects(0).build();
+                    let agent = outward::agent().timeout(Duration::from_secs(5)).redirects(0).build();
                     let (well, said) = match agent.get(&address).call() {
                         Ok(r) => (r.status() < 400, format!("Answered {}", r.status())),
                         Err(ureq::Error::Status(code, _)) => (false, format!("Answered {code}")),
@@ -259,7 +260,7 @@ impl Service {
     /// Asks GitHub who came back with this code: the account's name and number.
     fn github_account(&self, code: &str) -> Result<(String, u64), String> {
         let s = &self.settings;
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+        let agent = outward::agent().timeout(Duration::from_secs(15)).build();
         let said = agent
             .post(&format!("{}/login/oauth/access_token", s.github))
             .set("Accept", "application/json")

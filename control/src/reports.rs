@@ -108,7 +108,7 @@ impl Reports {
     }
 
     fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Option<Value>, String> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).redirects(0).build();
+        let agent = crate::outward::agent().timeout(Duration::from_secs(6)).redirects(0).build();
         let request = agent.request(method, &format!("{}/team/reports{path}", self.url)).set("Authorization", &format!("Bearer {}", self.key));
         let answer = match body {
             Some(b) => request.set("Content-Type", "application/json").send_string(&b.to_string()),
@@ -175,7 +175,7 @@ impl Reports {
         if !reference(name) || !matches!(n, "1" | "2" | "3") {
             return Ok(None);
         }
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).redirects(0).build();
+        let agent = crate::outward::agent().timeout(Duration::from_secs(6)).redirects(0).build();
         match agent.get(&format!("{}/team/reports/{name}/pictures/{n}", self.url)).set("Authorization", &format!("Bearer {}", self.key)).call() {
             Ok(r) => {
                 use std::io::Read;

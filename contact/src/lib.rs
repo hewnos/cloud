@@ -9,6 +9,7 @@
 //! sent the form: it listens on this machine only, behind a web server
 //! that passes the request on without it.
 
+mod outward;
 pub mod form;
 pub mod mail;
 mod verification;
@@ -78,7 +79,7 @@ impl Postal {
             "plain_body": body,
             "html_body": mail::html(m),
         });
-        let answer = ureq::post(&format!("{}/api/v1/send/message", self.url.trim_end_matches('/')))
+        let answer = outward::agent().build().post(&format!("{}/api/v1/send/message", self.url.trim_end_matches('/')))
             .timeout(Duration::from_secs(15))
             .set("X-Server-API-Key", &self.key)
             .set("Content-Type", "application/json")
