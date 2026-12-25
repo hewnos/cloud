@@ -3631,3 +3631,311 @@ fn real_stick_sent_and_pulled_out() {
         assert!(files(walk(&folder)) == must, "round {round}: the stick has something else");
     }
 }
+
+/// The disk is cut off the moment a sync has ended, after each thing a sync can
+/// do: the server keeps what it has and the disk has it all. See `real_stick`;
+/// a disk in a file does as well, copied at `pull` and mounted from the copy at
+/// `back`.
+#[test]
+fn real_stick_cut_off_right_after() {
+    let (Ok(stick), Ok(ctl)) = (std::env::var("HEWN_SYNC_STICK"), std::env::var("HEWN_SYNC_STICK_CTL")) else { return };
+    let run = |what: &str| assert!(std::process::Command::new(&ctl).arg(what).status().unwrap().success(), "{what}");
+    type Step = fn(&Shared, &Path);
+    let all: [(&str, Step); 12] = [
+        ("a new file came", |d, _| d.lock().unwrap().put("a/new", &vec![b'n'; 70_000])),
+        ("a new version came", |d, _| d.lock().unwrap().put("a/old", &vec![b'2'; 70_000])),
+        ("moved on the server", |d, _| d.lock().unwrap().shift("a/old", "a/moved")),
+        ("renamed here", |_, f| fs::rename(f.join("a/old"), f.join("a/renamed")).unwrap()),
+        ("a folder moved on the server", |d, _| d.lock().unwrap().shift("b", "c")),
+        ("the same new file on both sides", |d, f| {
+            d.lock().unwrap().put("a/both", &vec![b'b'; 70_000]);
+            fs::write(f.join("a/both"), vec![b'b'; 70_000]).unwrap();
+        }),
+        ("edited here", |_, f| fs::write(f.join("a/old"), vec![b'e'; 60_000]).unwrap()),
+        ("a new file here", |_, f| fs::write(f.join("a/mine"), vec![b'm'; 60_000]).unwrap()),
+        ("a removed file put back", |d, _| d.lock().unwrap().remove("a/old")),
+        ("a conflict settled for mine", |d, f| {
+            d.lock().unwrap().put("a/old", &vec![b's'; 50_000]);
+            fs::write(f.join("a/old"), vec![b'e'; 60_000]).unwrap();
+        }),
+        ("a new folder came", |d, _| {
+            let mut d = d.lock().unwrap();
+            d.folder("c");
+            d.put("c/one", &vec![b'1'; 70_000]);
+            d.put("c/two", &vec![b'2'; 70_000]);
+        }),
+        ("a new folder here", |_, f| {
+            fs::create_dir(f.join("c")).unwrap();
+            fs::write(f.join("c/one"), vec![b'1'; 70_000]).unwrap();
+            fs::write(f.join("c/two"), vec![b'2'; 70_000]).unwrap();
+        }),
+    ];
+    let mut bad = Vec::new();
+    for (name, step) in all {
+        let (data, a) = start(&["a/x", "b/y", "b/z", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+        data.lock().unwrap().put("a/old", &vec![b'1'; 50_000]);
+        let folder = Path::new(&stick).join("right after");
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let go = || sync_files(&a.client, &a.remote, &folder, &a.state(), Answer::None);
+        go().unwrap();
+        go().unwrap();
+        run("sync");
+        step(&data, &folder);
+        go().unwrap();
+        let mut must = data.lock().unwrap().all();
+        if name.contains("put back") {
+            run("sync");
+            put_back(&folder, &a.state(), &removed_files(&a.state()).unwrap()[0]).unwrap();
+            must.insert("a/old".into(), Some(vec![b'1'; 50_000]));
+        }
+        if name.contains("settled") {
+            run("sync");
+            settle(&folder, &a.state(), &conflicts(&a.state()).unwrap()[0], Settle::Mine).unwrap();
+            must.insert("a/old".into(), Some(vec![b'e'; 60_000]));
+        }
+        run("pull");
+        run("back");
+        let after: Vec<_> = (0..3).map(|_| go()).collect();
+        let here: BTreeMap<_, _> = walk(&folder).into_iter().filter(|(p, _)| !p.contains(".hewn-sync")).collect();
+        let sizes = |all: &BTreeMap<String, Option<Vec<u8>>>| all.iter().filter(|(p, _)| !p.starts_with('k')).filter_map(|(p, c)| Some(format!("{p}={}", c.as_ref()?.len()))).collect::<Vec<_>>().join(" ");
+        let there = data.lock().unwrap().all();
+        let right = there == must && here == must;
+        println!("{} {name}", if right { "right" } else { "WRONG" });
+        if !right {
+            println!("   must be: {}\n   server:  {}\n   disk:    {}\n   {after:?}", sizes(&must), sizes(&there), sizes(&here));
+            bad.push(name);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Runs a sync in a process of its own with one call to the disk failing for
+/// one path only.
+fn fails_at(a: &Computer, path: &Path, inject: &str) -> String {
+    let trace = a.base.join("trace");
+    let out = std::process::Command::new("strace").args(["-f", "-y", "-o"]).arg(&trace).arg("-P").arg(path).args(["-e", &format!("trace={}", inject.split(':').next().unwrap()), "-e", &format!("inject={inject}")]).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("FILES_BASE", &a.base).env("FILES_ADDRESS", &a.remote).output().unwrap();
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("INJECTED"), "{trace}");
+    String::from_utf8_lossy(&out.stdout).lines().find(|l| l.starts_with("child: ")).unwrap_or_default().to_owned()
+}
+
+/// The disk says that what was sent did not get onto it, with one of the
+/// errors a dying stick gives other than EIO (`blk_status_to_errno`:
+/// "critical target error" is EREMOTEIO, "critical medium error" ENODATA).
+/// Then the old contents are still there. They must not go over the new ones.
+#[test]
+fn sent_but_not_safe_here() {
+    let mut bad = Vec::new();
+    for errno in ["EIO", "EREMOTEIO", "ENODATA", "ETIMEDOUT", "ENOLINK", "EILSEQ", "ESTALE", "ENOMEDIUM"] {
+        let (data, a) = start(&["f", "g", "h"]);
+        a.sync();
+        a.write("f", "new and only good one");
+        let said = fails_at(&a, &a.file("f"), &format!("fsync:error={errno}"));
+        assert_eq!(there(&data, "f").unwrap(), "new and only good one");
+        // Put in again: the disk has what it had before.
+        a.write("f", "first f");
+        let _ = a.sync_with(Answer::None);
+        let now = there(&data, "f").unwrap();
+        println!("{errno}: {said}\n  the server then has {now:?}");
+        if now != "new and only good one" {
+            bad.push(errno);
+        }
+    }
+    assert!(bad.is_empty(), "the old version went over the new one after {bad:?}");
+}
+
+/// The same file on both sides: is it made safe here before the state knows
+/// it? If not, and the disk is pulled out, it looks removed or edited here.
+#[test]
+fn the_same_on_both_sides_is_made_safe() {
+    let (data, a) = start(&["k", "l", "m"]);
+    a.sync();
+    data.lock().unwrap().put("both", b"the same");
+    a.write("both", "the same");
+    let trace = a.base.join("trace");
+    std::process::Command::new("strace").args(["-f", "-y", "-o"]).arg(&trace).args(["-e", "trace=fsync,fdatasync,syncfs,sync"]).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("FILES_BASE", &a.base).env("FILES_ADDRESS", &a.remote).output().unwrap();
+    let trace = fs::read_to_string(trace).unwrap();
+    println!("{trace}");
+    assert!(fs::read_to_string(a.state()).unwrap().contains("\"both\""));
+    let (file, folder) = (format!("{}>", a.file("both").display()), format!("{}>", a.folder().display()));
+    assert!(trace.contains(&file) && trace.contains(&folder), "the state knows it, and nothing was made safe");
+}
+
+/// The same for a folder made on both sides.
+#[test]
+fn a_folder_on_both_sides_is_made_safe() {
+    let (data, a) = start(&["k", "l", "m"]);
+    a.sync();
+    data.lock().unwrap().folder("both");
+    fs::create_dir(a.file("both")).unwrap();
+    let trace = a.base.join("trace");
+    std::process::Command::new("strace").args(["-f", "-y", "-o"]).arg(&trace).args(["-e", "trace=fsync,fdatasync,syncfs,sync"]).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("FILES_BASE", &a.base).env("FILES_ADDRESS", &a.remote).output().unwrap();
+    let trace = fs::read_to_string(trace).unwrap();
+    println!("{trace}");
+    assert!(fs::read_to_string(a.state()).unwrap().contains("\"both\""));
+    assert!(trace.contains(&format!("{}>", a.folder().display())), "the state knows it, and nothing was made safe, nor was the disk asked");
+}
+
+/// A deep folder is moved into another deep one, here or there: together
+/// deeper than the state can be. The next sync must still be able to start.
+#[test]
+fn moved_deeper_than_the_state_can_be() {
+    let mut bad = Vec::new();
+    for on_server in [true, false] {
+        let (one, two) = (vec!["a"; 60].join("/"), vec!["b"; 60].join("/"));
+        let (data, a) = start(&[&format!("{one}/x"), &format!("{two}/y"), "k"]);
+        a.sync();
+        if on_server {
+            data.lock().unwrap().shift("a", &format!("{two}/a"));
+        } else {
+            fs::rename(a.file("a"), a.file(&two).join("a")).unwrap();
+        }
+        let results: Vec<_> = (0..3).map(|_| a.sync_with(Answer::None).map(|r| r.moved.len())).collect();
+        println!("moved on the server: {on_server}: {results:?}");
+        if results.iter().any(|r| matches!(r, Err(Error::State(_)))) {
+            bad.push(on_server);
+        }
+    }
+    assert!(bad.is_empty(), "no sync can start any more: {bad:?}");
+}
+
+/// One hidden file left in a folder that may only be read by now.
+#[test]
+fn one_folder_that_cannot_be_put_right() {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, a) = start(&["a/x", "b/y", "k"]);
+    a.sync();
+    fs::write(a.file("a/.hewn-sync-00-00-0.tmp"), "left by a run that was cut off").unwrap();
+    a.change_note("busy", "true");
+    fs::set_permissions(a.file("a"), fs::Permissions::from_mode(0o555)).unwrap();
+    let mut results = Vec::new();
+    for i in 0..3 {
+        data.lock().unwrap().put("b/y", format!("news {i}").as_bytes());
+        results.push(a.sync_with(Answer::None));
+    }
+    let b = a.read("b/y");
+    fs::set_permissions(a.file("a"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(b, "news 2", "nothing else is synced any more: {results:?}");
+}
+
+/// A conflict's copy stands where the folder for another one has to be: both
+/// have the same contents, and a file became a folder.
+#[test]
+fn a_conflict_where_a_copy_is() {
+    let (data, a) = start(&["a", "k", "l", "m"]);
+    a.sync();
+    a.write("a", "");
+    data.lock().unwrap().put("a", b"theirs");
+    assert_eq!(a.sync().conflicts.len(), 1);
+    // Later it is a folder, on both sides.
+    fs::remove_file(a.file("a")).unwrap();
+    a.sync();
+    a.write("a/in", "one");
+    a.sync();
+    a.write("a/in", "");
+    data.lock().unwrap().put("a/in", b"theirs too");
+    data.lock().unwrap().put("k", b"news");
+    let results: Vec<_> = (0..3).map(|_| a.sync_with(Answer::None)).collect();
+    println!("{results:?}\n{:?} {:?}", a.kept("conflicts"), a.hidden());
+    assert!(results[2].is_ok() && a.hidden().is_empty(), "{results:?}");
+}
+
+/// A bad spot on the disk (EIO) while a file is read to be sent: that is told,
+/// the others go on, and the server keeps what it has. Whether the disk itself
+/// is gone is asked of the mark; see the next one.
+#[test]
+fn eio_while_sending() {
+    for when in 1..=2 {
+        let (data, a) = start(&["f", "g"]);
+        a.sync();
+        a.write("f", "edited");
+        a.write("new", "new");
+        let said = fails_at(&a, &a.file("f"), &format!("read:error=EIO:when={when}"));
+        assert!(said.contains("Err") || said.contains("problems: [Problem"), "{when}: {said}");
+        assert!(matches!(there(&data, "f").as_deref(), Some("first f" | "edited")), "{when}: {said}");
+        a.sync();
+        a.sync();
+        assert_eq!((there(&data, "f").as_deref(), there(&data, "new").as_deref()), (Some("edited"), Some("new")), "{when}: {said}");
+        quiet(&data, &a);
+    }
+}
+
+/// The disk no longer takes what is written to the mark, by any of the errors
+/// it may give: nothing is removed on the server and nothing is noted.
+#[test]
+fn a_disk_that_does_not_answer() {
+    for (call, error) in [("pwrite64", "EIO"), ("pwrite64", "EROFS"), ("fsync", "EIO"), ("fsync", "EREMOTEIO")] {
+        let (data, a) = start(&["f", "g", "h", "i", "k", "l"]);
+        a.sync();
+        let state = fs::read(a.state()).unwrap();
+        fs::remove_file(a.file("f")).unwrap();
+        let said = fails_at(&a, &a.file(".hewn-sync"), &format!("{call}:error={error}"));
+        assert!(said.contains("Err"), "{call} {error}: {said}");
+        assert_eq!(there(&data, "f").as_deref(), Some("first f"), "{call} {error}: {said}");
+        // And with something that came: the state does not know it.
+        a.write("f", "first f");
+        data.lock().unwrap().put("new", b"new");
+        let said = fails_at(&a, &a.file(".hewn-sync"), &format!("{call}:error={error}"));
+        assert!(said.contains("Err"), "{call} {error}: {said}");
+        let now = String::from_utf8(fs::read(a.state()).unwrap()).unwrap();
+        assert!(!now.contains("\"name\":\"new\"") && now.len() < state.len() + 2000, "{call} {error}: {now}");
+        a.sync();
+        a.sync();
+        quiet(&data, &a);
+    }
+}
+
+/// The same for an empty folder, and for a disk that goes away in the middle:
+/// the mark could be written once, but no more when the state is saved.
+#[test]
+fn a_disk_that_does_not_answer_any_more() {
+    let (data, a) = start(&["f", "g", "h"]);
+    data.lock().unwrap().folder("empty");
+    a.sync();
+    a.sync();
+    fs::remove_dir(a.file("empty")).unwrap();
+    let said = fails_at(&a, &a.file(".hewn-sync"), "pwrite64:error=EIO");
+    assert!(said.contains("Err") && data.lock().unwrap().things.contains_key("empty"), "{said}");
+    fs::create_dir(a.file("empty")).unwrap();
+    a.sync();
+    data.lock().unwrap().put("new", b"new");
+    let said = fails_at(&a, &a.file(".hewn-sync"), "pwrite64:error=EIO:when=2+");
+    assert!(said.contains("Err"), "{said}");
+    // The disk lost what came. That is no removal.
+    fs::remove_file(a.file("new")).unwrap();
+    a.sync();
+    a.sync();
+    assert_eq!((there(&data, "new").as_deref(), a.read("new").as_str()), (Some("new"), "new"), "{said}");
+    assert!(data.lock().unwrap().things.contains_key("empty"));
+    quiet(&data, &a);
+}
+
+/// A folder gets a name here that nobody can use, or goes deeper than is
+/// synced. As for a single file: the server's stays, it is the only one there.
+#[test]
+fn a_folder_renamed_to_what_is_left_alone() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bad = Vec::new();
+    for case in ["no text", "a control character", "of the moment", "too deep"] {
+        let deep = vec!["b"; 98].join("/");
+        let (data, a) = start(&["old/x", "old/in/y", &format!("{deep}/k"), "k1", "k2", "k3", "k4", "k5", "k6"]);
+        a.sync();
+        let to = match case {
+            "no text" => a.folder().join(std::ffi::OsStr::from_bytes(b"B\xfccher")),
+            "a control character" => a.file("old\u{1}"),
+            "of the moment" => a.file("old.part"),
+            _ => a.file(&deep).join("old"),
+        };
+        fs::rename(a.file("old"), &to).unwrap();
+        let first = a.sync_with(Answer::None);
+        assert!(to.join("in/y").exists());
+        println!("{case}: {first:?}\n  there: {:?} {:?}", there(&data, "old/x"), there(&data, "old/in/y"));
+        // Where it can be there, it may have moved along.
+        let all: Vec<Vec<u8>> = data.lock().unwrap().all().into_values().flatten().collect();
+        if ["first old/x", "first old/in/y"].iter().any(|text| !all.iter().any(|t| t == text.as_bytes())) {
+            bad.push(case);
+        }
+    }
+    assert!(bad.is_empty(), "removed on the server while they are here: {bad:?}");
+}

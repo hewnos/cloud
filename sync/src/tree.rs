@@ -263,6 +263,17 @@ impl Tree {
         Some(names)
     }
 
+    /// How many levels there are below it.
+    pub fn height(&self, number: u64) -> usize {
+        let mut level: Vec<u64> = self.inside(number).map(|(_, n)| n).collect();
+        let mut height = 0;
+        while !level.is_empty() {
+            height += 1;
+            level = level.into_iter().flat_map(|n| self.inside(n)).map(|(_, n)| n).collect();
+        }
+        height
+    }
+
     /// Forgets everything but the notes, and of those what was decided about
     /// files.
     pub fn clear(&mut self) {

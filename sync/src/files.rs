@@ -305,6 +305,7 @@ impl Place {
         };
         let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         let own = if self.exact { ".hewn-sync" } else { "." };
+        let mut trouble = Ok(());
         for name in &names {
             let path = self.folder.join(name);
             if partial.contains(name) {
@@ -314,34 +315,46 @@ impl Place {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            let Some(rest) = name.strip_prefix(MOVING).and_then(|n| n.strip_suffix(".tmp")) else { continue };
-            let mut parts = rest.split('-');
-            let (expected, its_file) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-            let Ok(Look::File { hash, .. }) = self.view(&path, 0) else { continue };
-            let file = known.iter().map(|k| k.0).find(|f| name_mark(f) == its_file);
-            if let Some(file) = file.filter(|f| matches!(self.look(f), Ok(Look::Missing))) {
-                rename_new(&path, &self.folder.join(file))?;
-                self.changed.set(true);
-                continue;
+            // Trouble with one does not stop the others.
+            if let Err(e) = self.put_right(name, &names, known, own) {
+                if is_failing(&e) {
+                    return Err(e);
+                }
+                trouble = trouble.and(Err(e));
             }
-            // Cut off between a second name and the end of the first: the
-            // file is in its place as well.
-            let inode = |path: &Path| path.symlink_metadata().ok().filter(|m| m.nlink() > 1).map(|m| (m.dev(), m.ino()));
-            let its = inode(&path);
-            if its.is_some() && names.iter().any(|n| !n.starts_with(own) && name_mark(n) == its_file && inode(&self.folder.join(n)) == its) {
-                fs::remove_file(&path)?;
-                self.changed.set(true);
-                continue;
-            }
-            let unseen = known.iter().any(|k| k.1 == hash) && !known.iter().any(|k| k.1 == hash && k.2);
-            let saved = known.iter().any(|k| k.1 == hash && k.2);
-            let made_room = |n: &&String| !n.starts_with(own) && name_mark(n) == its_file;
-            let file = file.map(str::to_owned).or_else(|| names.iter().find(made_room).cloned()).unwrap_or_else(|| if self.exact { "recovered".to_owned() } else { format!("recovered.{}", extension(&path)) });
-            if saved || hex(&hash) == expected && !unseen {
-                self.keep_dated(&self.replaced, &path, &file, &hash, true)?;
-            } else {
-                self.keep_copy(&path, &file, &hash)?;
-            }
+        }
+        trouble
+    }
+
+    fn put_right(&self, name: &str, names: &[String], known: &[(&str, Hash, bool)], own: &str) -> io::Result<()> {
+        let path = self.folder.join(name);
+        let Some(rest) = name.strip_prefix(MOVING).and_then(|n| n.strip_suffix(".tmp")) else { return Ok(()) };
+        let mut parts = rest.split('-');
+        let (expected, its_file) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let Ok(Look::File { hash, .. }) = self.view(&path, 0) else { return Ok(()) };
+        let file = known.iter().map(|k| k.0).find(|f| name_mark(f) == its_file);
+        if let Some(file) = file.filter(|f| matches!(self.look(f), Ok(Look::Missing))) {
+            rename_new(&path, &self.folder.join(file))?;
+            self.changed.set(true);
+            return Ok(());
+        }
+        // Cut off between a second name and the end of the first: the
+        // file is in its place as well.
+        let inode = |path: &Path| path.symlink_metadata().ok().filter(|m| m.nlink() > 1).map(|m| (m.dev(), m.ino()));
+        let its = inode(&path);
+        if its.is_some() && names.iter().any(|n| !n.starts_with(own) && name_mark(n) == its_file && inode(&self.folder.join(n)) == its) {
+            fs::remove_file(&path)?;
+            self.changed.set(true);
+            return Ok(());
+        }
+        let unseen = known.iter().any(|k| k.1 == hash) && !known.iter().any(|k| k.1 == hash && k.2);
+        let saved = known.iter().any(|k| k.1 == hash && k.2);
+        let made_room = |n: &&String| !n.starts_with(own) && name_mark(n) == its_file;
+        let file = file.map(str::to_owned).or_else(|| names.iter().find(made_room).cloned()).unwrap_or_else(|| if self.exact { "recovered".to_owned() } else { format!("recovered.{}", extension(&path)) });
+        if saved || hex(&hash) == expected && !unseen {
+            self.keep_dated(&self.replaced, &path, &file, &hash, true)?;
+        } else {
+            self.keep_copy(&path, &file, &hash)?;
         }
         Ok(())
     }
@@ -480,7 +493,9 @@ impl Place {
     /// `conflicts/HASH/NAME`: the same contents again take the same place.
     fn keep_copy(&self, from: &Path, file: &str, hash: &Hash) -> io::Result<PathBuf> {
         let copy = self.move_to(from, &self.conflicts, self.conflicts.join(&hex(hash)[..16]), file)?;
-        // An edit nobody else has: do not wait for `settle_down`.
+        // An edit nobody else has: do not wait for `settle_down`. Nor did
+        // whoever wrote it wait for the disk.
+        File::open(&copy)?.sync_all()?;
         self.settle_down()?;
         Ok(copy)
     }
@@ -575,6 +590,22 @@ impl Place {
     }
 
     fn move_to(&self, from: &Path, base: &Path, group: PathBuf, file: &str) -> io::Result<PathBuf> {
+        let name = group.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let (stem, end) = name.strip_suffix(MINE).map_or((name.as_str(), ""), |stem| (stem, MINE));
+        let mut moved = self.move_into(from, base, group.clone(), file);
+        for n in 2..100 {
+            // An older copy is in the way: a file where a folder has to be, or
+            // the other way round. Then beside it.
+            match &moved {
+                Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotADirectory | ErrorKind::IsADirectory | ErrorKind::DirectoryNotEmpty) => {}
+                _ => break,
+            }
+            moved = self.move_into(from, base, group.with_file_name(format!("{stem}~{n}{end}")), file);
+        }
+        moved
+    }
+
+    fn move_into(&self, from: &Path, base: &Path, group: PathBuf, file: &str) -> io::Result<PathBuf> {
         let mut copy = group.join(&self.below).join(file);
         if copy.as_os_str().len() > LONGEST {
             // The system takes no longer path, though a folder can be so deep.
@@ -847,7 +878,9 @@ impl Held {
 
 /// The disk itself fails, or is gone.
 pub(crate) fn is_failing(e: &io::Error) -> bool {
-    [rustix::io::Errno::IO, rustix::io::Errno::NODEV, rustix::io::Errno::NXIO].iter().any(|n| e.raw_os_error() == Some(n.raw_os_error()))
+    use rustix::io::Errno;
+    // As the kernel names what a disk reports (`blk_status_to_errno`).
+    [Errno::IO, Errno::NODEV, Errno::NXIO, Errno::REMOTEIO, Errno::NODATA, Errno::TIMEDOUT, Errno::NOLINK, Errno::ILSEQ, Errno::STALE, Errno::NOMEDIUM].iter().any(|n| e.raw_os_error() == Some(n.raw_os_error()))
 }
 
 impl Drop for Held {
@@ -881,18 +914,23 @@ pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-/// What `statfs` calls an exFAT disk.
-const EXFAT: rustix::fs::FsWord = 0x2011_BAB0;
+/// What `statfs` calls the disks on which an fsync of a folder is known to
+/// make renames in it last: ext4 and those before it, XFS, Btrfs, F2FS, NTFS
+/// by the system's own driver, and memory.
+const ORDERLY: [rustix::fs::FsWord; 6] = [0xEF53, 0x5846_5342, 0x9123_683E, 0xF2F5_2010, 0x7366_746E, 0x0102_1994];
 
 /// Makes renames and removals in a folder last.
 pub(crate) fn sync_folder_entry(folder: &Path) -> io::Result<()> {
     let folder = File::open(folder)?;
-    // On exFAT, Linux (seen with 6.12) leaves a renamed file with a wrong
-    // checksum in its folder, and what is told to be safe is not. If the disk
-    // is pulled out then, a repair throws the file away. Only writing out all
-    // of the disk helps.
-    if rustix::fs::fstatfs(&folder).is_ok_and(|disk| disk.f_type == EXFAT) {
-        rustix::fs::syncfs(&folder)?;
+    // On FAT and exFAT it is not enough, seen with Linux 6.12: a file that was
+    // renamed is empty on a FAT disk until the system writes out more, and on
+    // exFAT has a wrong checksum, for which a repair throws it away. Only
+    // writing out all of the disk helps. So for any disk that is not known.
+    if !rustix::fs::fstatfs(&folder).is_ok_and(|disk| ORDERLY.contains(&disk.f_type)) {
+        match rustix::fs::syncfs(&folder) {
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {}
+            other => other?,
+        }
     }
     match folder.sync_all() {
         // Some network file systems cannot; they have rules of their own.

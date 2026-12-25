@@ -63,5 +63,6 @@ Nextcloud 34:
   - [x] What the README says about files.
   - [x] An independent review: four readings on 2026-12-23, the last one "yes".
   - [x] The long runs on the newest version (on 2026-12-24): 400 random runs with kills and 800 without, every step cut off, every call to the disk failing once, Nextcloud, Apache.
-  - [x] A real USB stick with FAT32 and exFAT (on 2026-12-24), pulled out again and again. It showed three ways to lose a file on the server, all repaired since: the system tells an error in writing only once, a FAT disk that is gone shows empty folders, and what was sent was not yet safe on the disk. On exFAT, Linux also leaves renamed files with a wrong checksum until the whole disk is written out.
+  - [ ] A real USB stick with FAT32 and exFAT. Pulled out again and again on 2026-12-24. Repaired since: the system tells an error in writing only once; a FAT disk that is gone shows empty folders; what was sent, and what was the same on both sides, was not yet safe on the disk; on FAT and exFAT a renamed file is not safe until the whole disk is written out. Open: once twelve files had older contents after a cut, the reason is not known.
+  - [x] A second independent review, of these repairs (2026-12-24): eight findings on files, five on calendars and contacts. Repaired but for one: very many single moves (20,000 and more) take long.
   - [ ] A network folder, and a real power cut.

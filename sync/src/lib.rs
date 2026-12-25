@@ -6,6 +6,10 @@
 //! The library has no user interface, writes no log and stores no password.
 //! It starts no threads of its own; ureq uses one for each name lookup. Calls block, within the time limits in [`Options`].
 
+// They change how names and disks are seen, for tests only.
+#[cfg(all(any(feature = "pretend-fat", feature = "pretend-new-numbers"), not(debug_assertions)))]
+compile_error!("the features `pretend-...` are for tests, not for a program");
+
 mod address;
 mod dav;
 mod error;

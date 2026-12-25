@@ -89,6 +89,9 @@ struct Data {
     hook: Option<Box<dyn FnOnce() + Send>>,
     /// After so many requests for single items, so many fail (500).
     fails: Option<(u32, u32)>,
+    /// Gives this item out twice in one answer, the second time with these
+    /// contents, so many times.
+    twice: Option<(String, String, usize)>,
 }
 
 impl Data {
@@ -217,7 +220,10 @@ fn one(stream: TcpStream, data: &mut Data) {
             let spoiled = data.poison.as_ref().is_some_and(|p| names.contains(p)) || data.poisons.iter().any(|p| names.contains(p));
             let names = names.into_iter();
             let failing = match data.fails { Some((0, 0)) | None => { data.fails = None; false } Some((0, n)) => { data.fails = Some((0, n - 1)); true } Some((skip, n)) => { data.fails = Some((skip - 1, n)); false } };
-            if failing || spoiled && (!data.poison_contents || body.contains("-data/>")) || data.no_items { (500, String::new(), String::new()) } else { list(names.filter(|n| !data.omits.contains(n)).filter_map(|n| data.items.get(&n).map(|i| entry(&n, i.0, Some(&i.1)))).collect()) }
+            if failing || spoiled && (!data.poison_contents || body.contains("-data/>")) || data.no_items { (500, String::new(), String::new()) } else { list(names.filter(|n| !data.omits.contains(n)).filter_map(|n| data.items.get(&n).map(|i| {
+                let again = data.twice.as_ref().filter(|t| t.0 == n).map(|t| entry(&n, i.0, Some(&t.1)).repeat(t.2)).unwrap_or_default();
+                entry(&n, i.0, Some(&i.1)) + &again
+            })).collect()) }
         }
         "PROPFIND" => {
             let mut all: String = data.items.iter().take(data.list_only.unwrap_or(usize::MAX)).map(|(n, i)| entry(n, i.0, None)).collect();
@@ -5986,5 +5992,105 @@ fn r22_renamed_over_a_known_one_in_the_middle() {
         assert_eq!(a.sync(), nothing());
         let want: Vec<String> = (if restore { &["a", "b", "c", "d", "e", "f"][..] } else { &["b", "f"] }).iter().map(|name| card(None, name)).collect();
         assert_eq!(both_sides(&a, &data), (sorted(want.clone()), sorted(want)), "restore {restore}");
+    }
+}
+
+// Found by the review of 3828d0a to 653e311.
+
+fn hidden(a: &Computer) -> Vec<String> {
+    fs::read_dir(a.folder()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with(".hewn-sync") && n != ".hewn-sync").collect()
+}
+
+/// A server that names one item twice in an answer: what is in the folder
+/// must be what the state says, or the next sync takes the other version for
+/// an edit made here and sends it over the item.
+#[test]
+fn u1_an_item_given_twice_in_one_answer() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().twice = Some(("e0.ics".into(), event("e0", "another"), 1));
+    a.sync();
+    println!("{:?}", a.files());
+    println!("left behind: {:?}", hidden(&a));
+    data.lock().unwrap().twice = None;
+    let second = a.sync();
+    let there = data.lock().unwrap().items["e0.ics"].1.clone();
+    assert_eq!(there, event("e0", "first"), "nobody edited anything, and the server's version was written over: {second:?}");
+    assert_eq!(second, nothing());
+}
+
+/// The same contents both times: no wrong version, but nothing left either.
+#[test]
+fn u1_an_item_given_twice_leaves_no_file_behind() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().twice = Some(("e0.ics".into(), event("e0", "first"), 1));
+    a.sync();
+    assert_eq!(hidden(&a), Vec::<String>::new());
+}
+
+/// How many files a server can have made and opened at once by naming one
+/// item again and again. Not a limit of the test's: only what is printed.
+#[test]
+fn u2_an_item_given_very_often_in_one_answer() {
+    let (data, a, _) = start(1);
+    data.lock().unwrap().twice = Some(("e0.ics".into(), event("e0", "first"), 20_000));
+    let begun = std::time::Instant::now();
+    let report = a.sync();
+    println!("{:?}, {} received, {} left behind", begun.elapsed(), report.received.len(), hidden(&a).len());
+    assert_eq!(hidden(&a), Vec::<String>::new());
+    assert_eq!(a.text("e0.ics"), event("e0", "first"));
+}
+
+/// Two items that can never be taken: a run that changes nothing writes
+/// nothing to the folder, says the README.
+#[test]
+fn u3_items_that_are_left_out_are_not_written_each_time() {
+    let (data, a, _) = start(3);
+    a.sync();
+    { let mut d = data.lock().unwrap(); d.put("half1.ics", "BEGIN:VCALENDAR"); d.put("half2.ics", "BEGIN:VCALENDAR\r\nX:2"); }
+    a.sync();
+    let changed = || fs::metadata(a.folder()).unwrap().modified().unwrap();
+    let before = changed();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let report = a.sync();
+    assert_eq!((report.received.len(), report.problems.len()), (0, 2));
+    assert_eq!(changed(), before, "files were made in the folder and removed again");
+}
+
+/// The disk with the folder takes no more writing, the one with the state
+/// does. What `status` says is all a program shows: it has to say so.
+#[test]
+fn u4_a_disk_that_takes_no_writing_is_said() {
+    let (data, a, address) = start(3);
+    a.sync();
+    data.lock().unwrap().put("e0.ics", &event("e0", "changed"));
+    let mut s = std::process::Command::new("strace");
+    s.args(["-f", "-qq", "-o", "/dev/null", "-e", "trace=pwrite64", "-e", "inject=pwrite64:error=ENOSPC:when=1+"]);
+    s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+    s.env("R3_BASE", &a.base).env("R3_ADDRESS", &address).env("R3_DO", "sync");
+    let out = String::from_utf8_lossy(&s.output().unwrap().stdout).into_owned();
+    println!("{}", out.lines().find(|l| l.contains("child: ")).unwrap());
+    assert_eq!(a.status().last_error.map(|e| e.code).as_deref(), Some("disk"));
+}
+
+/// A file is missing, but the disk takes no writing: it may be gone, and a FAT
+/// disk that is gone looks empty. So nothing is removed on the server.
+#[test]
+fn u5_missing_on_a_disk_that_does_not_answer() {
+    for (call, error) in [("pwrite64", "EIO"), ("fsync", "EREMOTEIO")] {
+        let (data, a, address) = start(6);
+        a.sync();
+        a.sync();
+        fs::remove_file(a.file("e0.ics")).unwrap();
+        let mut s = std::process::Command::new("strace");
+        s.args(["-f", "-qq", "-o", "/dev/null", "-P"]).arg(a.file(".hewn-sync")).args(["-e", &format!("trace={call}"), "-e", &format!("inject={call}:error={error}")]);
+        s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+        s.env("R3_BASE", &a.base).env("R3_ADDRESS", &address).env("R3_DO", "sync");
+        let out = String::from_utf8_lossy(&s.output().unwrap().stdout).into_owned();
+        let said = out.lines().find(|l| l.contains("child: ")).unwrap();
+        assert!(said.contains("Err"), "{call} {error}: {said}");
+        assert!(data.lock().unwrap().items.contains_key("e0.ics"), "{call} {error}: {said}");
+        // The disk is well again: now it was removed here.
+        a.sync();
+        assert!(!data.lock().unwrap().items.contains_key("e0.ics"));
     }
 }

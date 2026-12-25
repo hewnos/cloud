@@ -33,6 +33,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use rustix::fs::OFlags;
+
 use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
@@ -365,6 +367,12 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
         run.state.copies_dropped = Some(now);
     }
     let saved = run.save();
+    // What the folder's disk refused is not in the state, but that it did
+    // is said there: `status` is all a program shows.
+    if let Err(e) = &saved && let Ok(mut last) = State::load(&run.state.path, Some(&collection.url)) {
+        last.last_error = Some((e.code().to_owned(), now));
+        let _ = last.save();
+    }
     result.and(saved).map(|()| run.report)
 }
 
@@ -1150,7 +1158,10 @@ impl Run<'_> {
             other => other?,
         };
         let known: Vec<(&str, Hash, bool)> = self.state.items.values().map(|k| (k.file.as_str(), k.hash, k.seen)).collect();
-        self.place.recover(&known, &[])?;
+        // One that cannot be put right does not stop the sync each time.
+        if let Err(e) = self.place.recover(&known, &[]) {
+            self.disk_problem(String::new(), e, None)?;
+        }
         Ok(held)
     }
 
@@ -1714,7 +1725,11 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn take(&mut self, names: &[String], items: Vec<Item>) -> Result<()> {
+    fn take(&mut self, names: &[String], mut items: Vec<Item>) -> Result<()> {
+        // One given out twice counts once, or the contents written ahead
+        // are not those the state is told of.
+        let mut seen = HashSet::new();
+        items.retain(|i| seen.insert(i.name.clone()));
         self.write_ahead(&items)?;
         let result = self.keep_all(names, items);
         for (_, ready) in self.ready.drain() {
@@ -1727,7 +1742,7 @@ impl Run<'_> {
     /// is much faster than one by one. If that fails, each is written when
     /// its turn comes, and what is wrong is said about that one.
     fn write_ahead(&mut self, items: &[Item]) -> Result<()> {
-        let new = |i: &&Item| i.data.len() <= self.client.options().max_item && self.state.items.get(&i.name).is_none_or(|k| k.hash != hash(&i.data));
+        let new = |i: &&Item| i.data.len() <= self.client.options().max_item && Shape::of(&i.data, self.block()).whole && self.state.items.get(&i.name).is_none_or(|k| k.hash != hash(&i.data));
         let new: Vec<&Item> = items.iter().filter(new).collect();
         if new.len() > 1 {
             self.still_here()?;
@@ -1962,10 +1977,11 @@ impl Run<'_> {
                 self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash, uid, mine: true, seen: false, decided: None, before, tries, tried: seconds() });
                 // Programs mostly do not wait for the disk. After a power cut an
                 // old version would be here, and that would look like an edit.
-                match File::open(self.place.at(&file)).and_then(|f| f.sync_all()) {
-                    Err(e) if is_failing(&e) => self.disk_problem(file.clone(), e, None)?,
-                    _ => self.place.has_changed(),
+                let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+                if let Ok(file) = OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(self.place.at(&file)) {
+                    self.settled(file.sync_all())?;
                 }
+                self.place.has_changed();
                 self.report.sent.push(file);
                 self.done()
             }
@@ -2126,9 +2142,16 @@ impl Run<'_> {
         Ok(self.mark.as_ref().map_or(Ok(()), Held::prove)?)
     }
 
+    fn settled(&self, result: std::io::Result<()>) -> Result<()> {
+        match &self.mark {
+            Some(mark) => mark.trust(result)?,
+            None => result?,
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
-        let settled = self.place.settle_down();
-        if let Some(mark) = &self.mark { mark.trust(settled)? } else { settled? }
+        self.settled(self.place.settle_down())?;
         if self.counted {
             self.prove()?;
         }
