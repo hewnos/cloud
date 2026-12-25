@@ -2,7 +2,9 @@
 
 A Rust library that keeps calendars, contacts and folders of files in step with a server people already have, such as Nextcloud, through the open standards CalDAV, CardDAV and WebDAV. It is made for Hewn OS; other programs may use it too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
 
-**In development.** No released program uses it yet, and the interface can still change. It is tested against Nextcloud, Radicale and a plain WebDAV server (Apache). Folders of files were not tried yet on a real FAT or exFAT disk, such as most USB sticks. Keep a backup of what you try it with.
+**In development.** No released program uses it yet, and the interface can still change. It is tested against Nextcloud, Radicale and a plain WebDAV server (Apache). Keep a backup of what you try it with.
+
+**Known fault: do not sync a folder on a USB stick or another disk that can be pulled out.** If it is pulled out during a sync, the next sync can remove a file on the server or put an older version over a newer one. Found on December 24, 2026 with a real stick; a repair is being tested.
 
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
