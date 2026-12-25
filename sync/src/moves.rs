@@ -38,8 +38,9 @@ pub(crate) fn moves(tree: &Tree, here: &Here, there: &There, leave: &HashSet<u64
     let paths: HashSet<&str> = known.iter().map(|(path, ..)| path.as_str()).collect();
     let mut places = Places::new(here, there, &paths);
     let mut found: Vec<Move> = Vec::new();
+    let mut taken = Taken::default();
     for (path, number, node) in &known {
-        if leave.contains(number) || found.iter().any(|m| [&m.from, &m.to].iter().any(|p| touches(p, path))) {
+        if leave.contains(number) || taken.touches(path) {
             continue;
         }
         let (Some(at_here), Some(at_there)) = (places.here(tree, path, *number, node), places.there(tree, path, node)) else { continue };
@@ -57,9 +58,11 @@ pub(crate) fn moves(tree: &Tree, here: &Here, there: &There, leave: &HashSet<u64
             Some(Side::Server) => places.entry(&to).is_none(),
             None => true,
         };
-        if !free || paths.contains(to.as_str()) || inside(&from, &to) || found.iter().any(|m| [&m.from, &m.to].iter().any(|p| touches(p, &to) || touches(p, &from))) {
+        if !free || paths.contains(to.as_str()) || inside(&from, &to) || taken.touches(&to) || taken.touches(&from) {
             continue;
         }
+        taken.add(&from);
+        taken.add(&to);
         found.push(Move { number: *number, side, from, to });
     }
     found
@@ -69,8 +72,23 @@ fn inside(outer: &str, inner: &str) -> bool {
     inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn touches(a: &str, b: &str) -> bool {
-    inside(a, b) || inside(b, a)
+/// The places of moves so far, and the folders around them.
+#[derive(Default)]
+struct Taken {
+    places: HashSet<String>,
+    around: HashSet<String>,
+}
+
+impl Taken {
+    fn add(&mut self, path: &str) {
+        self.around.extend(path.match_indices('/').map(|(at, _)| path[..at].to_owned()));
+        self.places.insert(path.to_owned());
+    }
+
+    /// Whether a path is one of them, in one or around one.
+    fn touches(&self, path: &str) -> bool {
+        self.around.contains(path) || self.places.contains(path) || path.match_indices('/').any(|(at, _)| self.places.contains(&path[..at]))
+    }
 }
 
 struct Places<'a> {
@@ -274,6 +292,52 @@ mod tests {
         assert_eq!(found(was, &[("a", "one@1")], &[("b", "0")]), NONE);
         // A copy of one that is still there.
         assert_eq!(found(was, &[("a", "one@1"), ("b", "two@2"), ("c", "one@5")], same), NONE);
+    }
+
+    /// The same answer as by comparing with each one before.
+    #[test]
+    fn places_that_touch() {
+        let one = |a: &str, b: &str| inside(a, b) || inside(b, a);
+        let mut x: u64 = 9;
+        let mut path = || {
+            let mut parts = Vec::new();
+            loop {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                parts.push(["a", "b", "ab", "a b"][(x % 4) as usize]);
+                if (x >> 8).is_multiple_of(3) || parts.len() > 5 { return parts.join("/") }
+            }
+        };
+        let mut both = [0, 0];
+        for _ in 0..500 {
+            let (mut taken, mut all) = (Taken::default(), Vec::new());
+            for _ in 0..6 {
+                let next = path();
+                let slow = all.iter().any(|p: &String| one(p, &next));
+                assert_eq!(taken.touches(&next), slow, "{next} {all:?}");
+                both[usize::from(slow)] += 1;
+                taken.add(&next);
+                all.push(next);
+            }
+        }
+        assert!(both.iter().all(|n| *n > 300), "{both:?}");
+    }
+
+    /// Many files moved one by one: it must not grow with the square.
+    #[test]
+    fn very_many() {
+        let time = |count: usize| {
+            let names: Vec<(String, String, String, String)> = (0..count).map(|n| (format!("a/{n}"), format!("b/{n}"), format!("t{n}@{}", n + 10), (n + 2).to_string())).collect();
+            let was: Vec<(&str, &str)> = [("a/", "7"), ("b/", "8")].into_iter().chain(names.iter().map(|n| (n.0.as_str(), n.2.as_str()))).collect();
+            let now: Vec<(&str, &str)> = [("a/", "7"), ("b/", "8")].into_iter().chain(names.iter().map(|n| (n.1.as_str(), n.2.as_str()))).collect();
+            let same: Vec<(&str, &str)> = [("a/", "0"), ("b/", "1")].into_iter().chain(names.iter().map(|n| (n.0.as_str(), n.3.as_str()))).collect();
+            let (tree, here, there) = (known(&was), here(&now), there(&same));
+            let start = std::time::Instant::now();
+            assert_eq!(moves(&tree, &here, &there, &HashSet::new()).len(), count);
+            start.elapsed()
+        };
+        let (small, large) = (time(2_000), time(20_000));
+        println!("2,000: {small:?}, 20,000: {large:?}");
+        assert!(large < small * 40 + std::time::Duration::from_millis(200), "{small:?} {large:?}");
     }
 
     #[test]
