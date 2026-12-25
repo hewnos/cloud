@@ -1277,6 +1277,8 @@ fn moved_on_the_server() {
     assert_eq!(a.read("deep/film.part"), "half");
 }
 
+// With new numbers a folder is moved file by file.
+#[cfg(not(feature = "pretend-new-numbers"))]
 #[test]
 fn moved_here() {
     let (data, a) = start(&["a/1", "a/b/2", "a/b/3", "c/4", "5"]);
@@ -1296,7 +1298,9 @@ fn moved_here() {
     only_moved(&data, &a, &[("new", "old"), ("old/deep/b/2", "2")]);
 }
 
-/// Moved and changed at once, on one side or on both.
+/// Moved and changed at once, on one side or on both. With new numbers it is
+/// not seen that a folder was moved: then what was edited is there twice.
+#[cfg(not(feature = "pretend-new-numbers"))]
 #[test]
 fn moved_and_changed() {
     let (data, a) = start(&["a/1", "a/2", "a/3", "b/4", "c/5", "c/6", "7", "8", "9"]);
@@ -3469,4 +3473,161 @@ fn what_another_sync_left_is_not_ours() {
     assert!(theirs.iter().all(|name| a.read(name) == "half of theirs"));
     assert!(!a.file("x/.hewn-sync.0123456789ab-1.part").exists());
     assert!(a.kept("conflicts").is_empty());
+}
+
+/// On a real stick, taken out and put in between the syncs. The state is on
+/// the computer. `HEWN_SYNC_STICK` is a folder on it, `HEWN_SYNC_STICK_CTL` a
+/// program that takes it `out`, puts it `in`, or does both (`replug`).
+#[test]
+fn real_stick() {
+    let Ok(stick) = std::env::var("HEWN_SYNC_STICK") else { return };
+    let ctl = |what: &str| assert!(std::process::Command::new(std::env::var("HEWN_SYNC_STICK_CTL").unwrap()).arg(what).status().unwrap().success(), "{what}");
+    let (data, a) = start(&[]);
+    let folder = Path::new(&stick).join("folder");
+    let state = a.state();
+    let go = |answer| sync_files(&a.client, &a.remote, &folder, &state, answer);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    for f in ["Photos", "Docs", "Docs/Old", "Music"] {
+        fs::create_dir_all(folder.join(f)).unwrap();
+        for i in 0..5 { fs::write(folder.join(f).join(format!("n{i}.txt")), format!("{f} {i}")).unwrap(); }
+    }
+    let r = go(Answer::None).unwrap();
+    assert_eq!((r.sent.len(), r.problems.len()), (20, 0), "{r:?}");
+    ctl("replug");
+    assert_eq!(go(Answer::None), Ok(Report::default()));
+    // Out: nothing is taken for removed.
+    let before = data.lock().unwrap().all();
+    ctl("out");
+    println!("stick out: {:?}", go(Answer::None));
+    assert_eq!(data.lock().unwrap().all(), before);
+    ctl("in");
+    assert_eq!(go(Answer::None), Ok(Report::default()));
+    // Changed on another computer meanwhile, and here on yet another one.
+    ctl("replug");
+    fs::write(folder.join("Docs/n1.txt"), "changed").unwrap();
+    fs::rename(folder.join("Music"), folder.join("Songs")).unwrap();
+    fs::remove_file(folder.join("Photos/n4.txt")).unwrap();
+    data.lock().unwrap().put("Docs/Old/n2.txt", b"theirs");
+    ctl("replug");
+    let r = go(Answer::None).unwrap();
+    println!("after all that: {r:?}");
+    for _ in 0..3 { go(Answer::None).unwrap(); }
+    let there = data.lock().unwrap().all();
+    let here: BTreeMap<_, _> = walk(&folder).into_iter().filter(|(p, _)| !p.contains(".hewn-sync")).collect();
+    assert_eq!(here, there);
+    assert!(there.contains_key("Songs/n3.txt") && !there.contains_key("Music") && !there.contains_key("Photos/n4.txt"));
+    assert_eq!((there["Docs/n1.txt"].as_deref(), there["Docs/Old/n2.txt"].as_deref()), (Some(&b"changed"[..]), Some(&b"theirs"[..])));
+    // Other letters for a name, there. On such a disk the system may keep the
+    // old ones; nothing is lost and it comes to rest.
+    data.lock().unwrap().shift("Photos/n0.txt", "Photos/N0.txt");
+    for _ in 0..3 { go(Answer::None).unwrap(); }
+    ctl("replug");
+    assert_eq!((go(Answer::None), fs::read_to_string(folder.join("Photos/N0.txt")).unwrap()), (Ok(Report::default()), "Photos 0".into()));
+    assert_eq!(data.lock().unwrap().all().keys().filter(|p| p.eq_ignore_ascii_case("Photos/n0.txt")).count(), 1);
+    // Names that the disk cannot have, or not both: said, and left alone there.
+    for name in ["Docs/README", "Docs/readme", "Docs/why?", "Docs/end."] {
+        data.lock().unwrap().put(name, name.as_bytes());
+    }
+    let there = data.lock().unwrap().all();
+    for _ in 0..2 {
+        let names: Vec<String> = go(Answer::None).unwrap().problems.into_iter().map(|p| p.file).collect();
+        assert_eq!(names, ["Docs/end.", "Docs/readme", "Docs/why?"]);
+        ctl("replug");
+    }
+    assert_eq!((data.lock().unwrap().all(), fs::read_to_string(folder.join("Docs/README")).unwrap()), (there, "Docs/README".into()));
+    for name in ["Docs/readme", "Docs/why?", "Docs/end."] {
+        data.lock().unwrap().remove(name);
+    }
+    go(Answer::None).unwrap();
+    // Large, there and back.
+    data.lock().unwrap().put("Songs/big", &vec![7; 20_000_000]);
+    go(Answer::None).unwrap();
+    ctl("replug");
+    assert_eq!(fs::read(folder.join("Songs/big")).unwrap(), vec![7; 20_000_000]);
+    assert_eq!(go(Answer::None), Ok(Report::default()));
+}
+
+/// Pulled out while a sync writes to it. What the server has must not become
+/// half a file, and nothing goes there. The program above also does `pull` and
+/// `back`.
+#[test]
+fn real_stick_pulled_out() {
+    let (Ok(stick), Ok(ctl)) = (std::env::var("HEWN_SYNC_STICK"), std::env::var("HEWN_SYNC_STICK_CTL")) else { return };
+    let run = |what: &str| assert!(std::process::Command::new(&ctl).arg(what).status().unwrap().success(), "{what}");
+    let number = |what: &str, or: u64| std::env::var(what).map_or(or, |s| s.parse().unwrap());
+    let (data, a) = start(&[]);
+    let folder = Path::new(&stick).join("pulled");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let go = || sync_files(&a.client, &a.remote, &folder, &a.state(), Answer::None);
+    go().unwrap();
+    let mut must: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for round in 0..number("HEWN_SYNC_SEEDS", 8) {
+        for i in 0..40u64 {
+            // New ones, and new versions of old ones.
+            let (path, size) = (format!("d{}/f{}", i % 3, (round * 7 + i) % 60), [300, 40_000, 900_000, 3_000_000][(i % 4) as usize]);
+            let contents: Vec<u8> = format!("{round} {i} ").into_bytes().into_iter().cycle().take(size).collect();
+            data.lock().unwrap().folder(&format!("d{}", i % 3));
+            data.lock().unwrap().put(&path, &contents);
+            must.insert(path, contents);
+        }
+        let (program, wait) = (ctl.clone(), number("HEWN_SYNC_PULL_AFTER", 100) + round * number("HEWN_SYNC_PULL_STEP", 700));
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            std::process::Command::new(program).arg("pull").status().unwrap()
+        });
+        let result = go();
+        assert!(t.join().unwrap().success());
+        let short = match &result { Ok(r) => format!("ok, {} received, {} problems", r.received.len(), r.problems.len()), Err(e) => format!("{e:?}") };
+        let out = go();
+        run("back");
+        let sent = |r: &Report| r.sent.len() + r.removed_there.len() + r.conflicts.len() + r.moved.len();
+        let after: Vec<Report> = (0..3).map(|_| go().unwrap()).collect();
+        println!("round {round}, pulled after {wait} ms: {short}; while out: {:?}; then received {:?}, sent, removed or in conflict {:?}", out.map(|r| r.problems.len()), after.iter().map(|r| r.received.len()).collect::<Vec<_>>(), after.iter().map(sent).collect::<Vec<_>>());
+        let files = |all: BTreeMap<String, Option<Vec<u8>>>| all.into_iter().filter(|(p, _)| !p.contains(".hewn-sync")).filter_map(|(p, c)| Some((p, c?))).collect::<BTreeMap<_, _>>();
+        let (there, here) = (files(data.lock().unwrap().all()), files(walk(&folder)));
+        let wrong = |all: &BTreeMap<String, Vec<u8>>| must.iter().filter(|(p, c)| all.get(*p) != Some(c)).map(|(p, c)| format!("{p}: {:?} of {}", all.get(p).map(Vec::len), c.len())).collect::<Vec<_>>();
+        assert_eq!((wrong(&there), wrong(&here)), (vec![], vec![]), "round {round}: wrong there, wrong here");
+        assert_eq!((there.len(), here.len()), (must.len(), must.len()), "round {round}");
+    }
+}
+
+/// Changed here by a program that does not wait for the disk, sent, and
+/// pulled out right then: what the server got stays there.
+#[test]
+fn real_stick_sent_and_pulled_out() {
+    let (Ok(stick), Ok(ctl)) = (std::env::var("HEWN_SYNC_STICK"), std::env::var("HEWN_SYNC_STICK_CTL")) else { return };
+    let run = |what: &str| assert!(std::process::Command::new(&ctl).arg(what).status().unwrap().success(), "{what}");
+    let (data, a) = start(&[]);
+    let folder = Path::new(&stick).join("sent");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let go = || sync_files(&a.client, &a.remote, &folder, &a.state(), Answer::None);
+    let files = |all: BTreeMap<String, Option<Vec<u8>>>| all.into_iter().filter(|(p, _)| !p.contains(".hewn-sync")).filter_map(|(p, c)| Some((p, c?.len()))).collect::<BTreeMap<_, _>>();
+    let rounds = std::env::var("HEWN_SYNC_SEEDS").map_or(4, |s| s.parse().unwrap());
+    for round in 0..rounds {
+        for i in 0..12 {
+            let place = folder.join(format!("d{}", i % 3));
+            fs::create_dir_all(&place).unwrap();
+            // Written over, new, saved by way of another name, and renamed.
+            fs::write(place.join(format!("over{i}")), vec![b'a' + round as u8; 5000 + 100 * round]).unwrap();
+            fs::write(place.join(format!("new{round}-{i}")), vec![b'n'; 3000 + i]).unwrap();
+            fs::write(place.join("saving~"), vec![b's'; 9000 + 100 * round + i]).unwrap();
+            fs::rename(place.join("saving~"), place.join(format!("saved{i}"))).unwrap();
+            if round > 0 {
+                fs::rename(place.join(format!("new{}-{i}", round - 1)), place.join(format!("moved{}-{i}", round - 1))).unwrap();
+            }
+        }
+        fs::create_dir_all(folder.join(format!("folder{round}/inner"))).unwrap();
+        fs::write(folder.join(format!("folder{round}/inner/x")), format!("in {round}")).unwrap();
+        let must = files(walk(&folder));
+        let first = go().unwrap();
+        run("pull");
+        run("back");
+        let after: Vec<Report> = (0..3).map(|_| go().unwrap()).collect();
+        println!("round {round}: {} sent, {} moved, {} problems; then sent {:?}, removed there {:?}, received {:?}", first.sent.len(), first.moved.len(), first.problems.len(), after.iter().map(|r| r.sent.len()).collect::<Vec<_>>(), after.iter().map(|r| r.removed_there.len()).collect::<Vec<_>>(), after.iter().map(|r| r.received.len()).collect::<Vec<_>>());
+        assert!(files(data.lock().unwrap().all()) == must, "round {round}: the server has something else");
+        assert!(files(walk(&folder)) == must, "round {round}: the stick has something else");
+    }
 }

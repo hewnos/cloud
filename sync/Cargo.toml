@@ -29,6 +29,9 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 [features]
 # Only for tests: names behave as on a FAT disk.
 pretend-fat = []
+# Only for tests: files have new numbers in each sync, as on a FAT disk that
+# was taken out in between.
+pretend-new-numbers = []
 
 [lints.rust]
 unsafe_code = "deny"

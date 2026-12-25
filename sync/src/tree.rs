@@ -40,6 +40,31 @@ pub(crate) const MAX_DEPTH: usize = 100;
 /// the disk, for which the system takes half a minute or a little more.
 const SETTLED: i128 = 60_000_000_000;
 
+/// The number of a file or folder on its disk, to compare with what the state
+/// has. A FAT disk has none: the system gives them out anew, from the first,
+/// when the disk was taken out or the computer started again.
+#[cfg(not(feature = "pretend-new-numbers"))]
+pub(crate) fn number_on_disk(inode: u64) -> u64 {
+    inode
+}
+
+#[cfg(feature = "pretend-new-numbers")]
+thread_local!(static NUMBERS: std::cell::RefCell<std::collections::HashMap<u64, u64>> = Default::default());
+
+#[cfg(feature = "pretend-new-numbers")]
+pub(crate) fn number_on_disk(inode: u64) -> u64 {
+    NUMBERS.with_borrow_mut(|all| {
+        let next = all.len() as u64 + 1;
+        *all.entry(inode).or_insert(next)
+    })
+}
+
+/// Stands in tests for a disk that is put in anew.
+#[cfg(feature = "pretend-new-numbers")]
+pub(crate) fn new_numbers() {
+    NUMBERS.with_borrow_mut(std::collections::HashMap::clear);
+}
+
 /// What a file looks like without reading it. A change of the contents sets
 /// `changed`, but see `SETTLED`, and programs cannot set it back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,7 +79,7 @@ pub(crate) struct Stamp {
 impl Stamp {
     pub fn of(m: &Metadata) -> Self {
         let time = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
-        Self { size: m.len(), modified: time(m.mtime(), m.mtime_nsec()), changed: time(m.ctime(), m.ctime_nsec()), inode: m.ino() }
+        Self { size: m.len(), modified: time(m.mtime(), m.mtime_nsec()), changed: time(m.ctime(), m.ctime_nsec()), inode: number_on_disk(m.ino()) }
     }
 
     /// From a disk that knows whole seconds only, most likely.
@@ -479,7 +504,7 @@ pub(crate) fn look_around(folder: &Path, tree: &Tree, max: usize, cancel: &Cance
                 Ok(m) if m.is_dir() && depth + 1 >= MAX_DEPTH => Found::Blocked(Why::TooDeep),
                 Ok(m) if m.is_dir() => {
                     open.push((inner.clone(), known, depth + 1));
-                    Found::Folder { inode: m.ino() }
+                    Found::Folder { inode: number_on_disk(m.ino()) }
                 }
                 Ok(m) if m.is_file() => match known.and_then(|k| tree.get(k)).map(|n| &n.what) {
                     Some(What::File { hash, stamp: Some(stamp), .. }) if *stamp == Stamp::of(&m) => Found::File { hash: *hash, stamp: Some(*stamp) },

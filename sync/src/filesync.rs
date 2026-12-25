@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::dav::Client;
 use crate::error::{Error, Result, Side};
-use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, hex, parent, seconds, sync_folder_entry, write_mark};
+use crate::files::{Fill, Hash, Held, Mark, Place, Put, Ready, Taken, beside, hex, is_failing, parent, seconds, sync_folder_entry, write_mark};
 use crate::folder::{Answer, Conflict, KEEP_REMOVED, LastError, Problem, ProblemReason, Question, Report, Status, StoredProblem, about_one_item, clock_after, collection_id, lock, new_id, remove_own, server_problem, unusual, within};
 use crate::http::Cancel;
 use crate::moves::{Move, moves};
@@ -30,7 +30,7 @@ use crate::names::{Respell, Rules, on_disk, straighten};
 use crate::plan::{Act, Plan, Step, There, Trouble, Wanted, plan};
 use crate::room::{Disk, make_room, same_disk};
 use crate::storage::{Entry, EntryType, Large, Only};
-use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, below, look_around, passing, path_of, read_through, usable_here};
+use crate::tree::{Found, Here, MAX_DEPTH, Node, ROOT, Stamp, Tree, What, Why, below, look_around, number_on_disk, passing, path_of, read_through, usable_here};
 
 /// How often a run starts over by itself.
 const ROUNDS: usize = 5;
@@ -53,6 +53,8 @@ const ROOMS: usize = 100;
 /// `remote`: from [`Client::files`], and below that as
 /// [`Client::folder`] lists it.
 pub fn sync_files(client: &Client, remote: &str, folder: &Path, state: &Path, answer: Answer) -> Result<Report> {
+    #[cfg(feature = "pretend-new-numbers")]
+    crate::tree::new_numbers();
     let _lock = lock(state)?;
     let remote = client.below(remote, "")?;
     // Left from a `stop_syncing` cut short: this is a new start.
@@ -117,6 +119,14 @@ fn split(path: &str) -> (&str, &str) {
 
 fn join(folder: &str, name: &str) -> String {
     if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") }
+}
+
+/// Files here that the state does not know and that do not get to the server.
+#[derive(Default)]
+struct Strays {
+    by_number: HashMap<u64, String>,
+    /// Only those with a name that nobody can use: nobody else reads them.
+    by_contents: HashMap<Hash, String>,
 }
 
 /// An open folder in the synced one.
@@ -227,7 +237,7 @@ struct Run<'a> {
     unlisted: HashSet<String>,
     /// The disk's numbers of files here that are not synced in this round,
     /// with their paths; looked up when first needed.
-    strays: Option<HashMap<u64, String>>,
+    strays: Option<Strays>,
     /// Contents at paths where the server allows nothing to be done.
     forbidden: HashSet<Hash>,
     unsaved: usize,
@@ -260,6 +270,10 @@ impl Run<'_> {
             self.undone.clear();
             self.raced.clear();
             let mut here = look_around(&path_of(&self.top), &self.tree, self.client.options().max_items, &self.client.options().cancel)?;
+            // Something known is not here: only if the disk is.
+            if here.keys().filter(|path| self.number(path).is_some()).count() < self.tree.len() {
+                self.prove()?;
+            }
             let mut there = self.list(whole)?;
             self.unlisted.clone_from(&there.failed);
             let (respell, held) = straighten(self.rules, &self.tree, &mut here, &mut there);
@@ -718,7 +732,13 @@ impl Run<'_> {
         };
         let entry = Entry { name: old.to_owned(), entry_type, etag, id: None, modified: None, can_write: true, can_remove: true, can_move: true, encrypted: false };
         match self.client.move_entry(&self.client.below(&self.remote, from)?, &entry, &self.client.below(&self.remote, to)?, new) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                // The new name must last here as well.
+                if let Ok(room) = self.room(to) {
+                    room.place.has_changed();
+                }
+                Ok(true)
+            }
             Err(e) if e == Error::ChangedOnServer || e == Error::ServerFull || about_one_item(&e) => Ok(false),
             Err(e) => Err(e),
         }
@@ -793,10 +813,22 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Without a proof that the disk is there nothing is noted: a state that
+    /// knows files the disk lost would read as "removed here".
+    fn prove(&self) -> Result<()> {
+        Ok(self.mark.as_ref().map_or(Ok(()), Held::prove)?)
+    }
+
+    fn settled<T>(&self, result: std::io::Result<T>) -> Result<T> {
+        Ok(if let Some(mark) = &self.mark { mark.trust(result)? } else { result? })
+    }
+
     fn save(&mut self) -> Result<()> {
         self.unsaved = 0;
-        for room in self.rooms.values() {
-            room.place.settle_down()?;
+        let settled = self.rooms.values().try_for_each(|room| room.place.settle_down());
+        self.settled(settled)?;
+        if self.counted {
+            self.prove()?;
         }
         if self.rooms.len() > ROOMS && self.waiting.is_empty() {
             self.rooms.clear();
@@ -870,6 +902,7 @@ impl Run<'_> {
         match e.kind() {
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::ReadOnlyFilesystem => return Err(Error::Disk(e.kind())),
             ErrorKind::NotFound | ErrorKind::NotADirectory => self.race(path),
+            kind if is_failing(e) => return self.settled(Err(kind.into())),
             kind => self.fail(path, ProblemReason::Disk(kind)),
         }
         Ok(())
@@ -968,6 +1001,9 @@ impl Run<'_> {
             Ok(()) => {
                 self.count_on()?;
                 self.know_folder(step);
+                if let Ok(room) = self.room(folder) {
+                    room.place.has_changed();
+                }
                 Ok(())
             }
             Err(e) => self.refused(&step.path, e),
@@ -1354,6 +1390,14 @@ impl Run<'_> {
         self.count_on()?;
         // If it was written meanwhile, its hash will differ from this one.
         let stamp = Stamp::if_settled(&before, &file).ok().flatten();
+        // Programs mostly do not wait for the disk. After a power cut an old
+        // version would be here, and that would look like an edit.
+        if let Err(e) = file.sync_all() {
+            self.disk(&step.path, &e)?;
+        }
+        if let Ok(room) = self.room(folder) {
+            room.place.has_changed();
+        }
         if etag.is_none() {
             // Its tag comes with the next list.
             self.leave(&step.path);
@@ -1411,7 +1455,7 @@ impl Run<'_> {
         });
         let known_hash = self.tree.get(number).and_then(|n| if let What::File { hash, .. } = n.what { Some(hash) } else { None });
         // By its number on the disk, or by its contents.
-        let renamed = if back || !was_file { None } else { self.stray(number).or_else(|| self.unsent.get(&known_hash?)?.first().cloned()) };
+        let renamed = if back || !was_file { None } else { self.stray(number)?.or_else(|| self.unsent.get(&known_hash?)?.first().cloned()) };
         let from = self.client.below(&self.remote, folder)?;
         let removed = match self.tree.get(number).map(|n| n.what.clone()) {
             _ if back => return self.raced(&step.path),
@@ -1465,32 +1509,45 @@ impl Run<'_> {
     /// Where a known file is here now, if it has a name that did not get to
     /// the server: one that nobody can use or that the server refuses, or it
     /// is written all the time.
-    fn stray(&mut self, number: u64) -> Option<String> {
+    fn stray(&mut self, number: u64) -> Result<Option<String>> {
         if self.strays.is_none() {
-            self.strays = Some(self.find_strays());
+            let found = self.find_strays()?;
+            // Nor is it under another name, if the disk is still there.
+            self.prove()?;
+            self.strays = Some(found);
         }
-        let inode = if let Some(What::File { stamp: Some(stamp), .. }) = self.tree.get(number).map(|n| &n.what) { Some(stamp.inode) } else { None };
-        let by_number = inode.and_then(|inode| self.strays.as_ref()?.get(&inode)).filter(|path| self.number(path).is_none());
+        let (inode, hash) = match self.tree.get(number).map(|n| &n.what) {
+            Some(What::File { stamp, hash, .. }) => (stamp.map(|s| s.inode), Some(*hash)),
+            _ => (None, None),
+        };
+        let by_number = inode.and_then(|inode| self.strays.as_ref()?.by_number.get(&inode)).filter(|path| self.number(path).is_none());
+        // The disk may have given out new numbers since.
+        let by_contents = || self.strays.as_ref()?.by_contents.get(&hash?).cloned();
         // From an earlier run. Saved anew since, it has another number.
         let from_before = || self.tree.note("held").as_array()?.iter().find(|h| h[0] == number)?[1].as_str().filter(|path| self.looked.contains_key(*path) && self.number(path).is_none()).map(str::to_owned);
-        by_number.cloned().or_else(from_before)
+        Ok(by_number.cloned().or_else(from_before).or_else(by_contents))
     }
 
-    fn find_strays(&self) -> HashMap<u64, String> {
+    fn find_strays(&self) -> Result<Strays> {
         let is_stray = |path: &str| matches!(self.looked.get(path), Some(Found::Blocked(_) | Found::File { .. })) && self.number(path).is_none();
         let folders: HashSet<&str> = self.looked.keys().filter(|path| is_stray(path)).map(|path| split(path).0).collect();
-        let mut found = HashMap::new();
+        let mut found = Strays::default();
         for folder in folders {
             let Ok(open) = below(&self.top, folder) else { continue };
             for entry in fs::read_dir(path_of(&open)).into_iter().flatten().flatten() {
                 // As `look_around` writes what is no text.
                 let path = join(folder, &entry.file_name().to_string_lossy());
                 if is_stray(&path) && entry.file_type().is_ok_and(|t| t.is_file()) {
-                    found.insert(entry.ino(), path);
+                    if self.looked.get(&path) == Some(&Found::Blocked(Why::Name))
+                        && let Some(Found::File { hash, .. }) = read_through(&entry.path(), &self.client.options().cancel)?
+                    {
+                        found.by_contents.insert(hash, path.clone());
+                    }
+                    found.by_number.insert(number_on_disk(entry.ino()), path);
                 }
             }
         }
-        found
+        Ok(found)
     }
 
     /// Remembers under which name a file is here that the server still has
@@ -1529,7 +1586,7 @@ impl Run<'_> {
         let gone: Vec<String> = self.rooms.keys().filter(|p| *p == path || p.starts_with(&inner)).cloned().collect();
         for path in gone {
             if let Some(room) = self.rooms.remove(&path) {
-                room.place.settle_down()?;
+                self.settled(room.place.settle_down())?;
             }
         }
         Ok(())

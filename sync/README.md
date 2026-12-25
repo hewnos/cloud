@@ -2,9 +2,7 @@
 
 A Rust library that keeps calendars, contacts and folders of files in step with a server people already have, such as Nextcloud, through the open standards CalDAV, CardDAV and WebDAV. It is made for Hewn OS; other programs may use it too. License: GPL-3.0-or-later, see `LICENSE` (the rest of this repository is AGPL-3.0-or-later).
 
-**In development.** No released program uses it yet, and the interface can still change. It is tested against Nextcloud, Radicale and a plain WebDAV server (Apache). Keep a backup of what you try it with.
-
-**Known fault: do not sync a folder on a USB stick or another disk that can be pulled out.** If it is pulled out during a sync, the next sync can remove a file on the server or put an older version over a newer one. Found on December 24, 2026 with a real stick; a repair is being tested.
+**In development.** No released program uses it yet, and the interface can still change. It is tested against Nextcloud, Radicale and a plain WebDAV server (Apache). Keep a backup of what you try it with. Until December 24, 2026 it could lose files on the server when a USB stick was pulled out during or right after a sync: do not use an older version for a folder on such a disk.
 
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
@@ -86,7 +84,10 @@ Good to know:
 
 - The first sync reads every file that is on both sides already, from the server as well.
 - A file that is written all the time, such as a disk of a virtual machine, is reported as `changed-meanwhile`. Where a large file goes in pieces (Nextcloud), it is never put together from two versions. Elsewhere, and for a small file, a half written version may be sent; the next sync sends it again.
-- On a disk that takes `Readme` and `readme` for one name (FAT, exFAT, many network folders) only one of them can be here. The other is reported as `unusable-name` and stays as it is on the server. Tried with a stand-in for such a disk (`--features pretend-fat`), not yet on a real one.
+- On a disk that takes `Readme` and `readme` for one name (FAT, exFAT, many network folders) only one of them can be here. The other is reported as `unusable-name` and stays as it is on the server. Tried on a real USB stick with FAT32 and exFAT, and with a stand-in for such a disk (`--features pretend-fat`).
+- A USB stick (FAT32 or exFAT) that is pulled out must not cost anything on the server: before anything is noted as saved, and before anything counts as removed here, the disk has to show that it is still there. Tried with one real stick, cut off some fifty times during a sync and twenty times right after one, on Linux 6.12. A repair of the stick afterwards can still damage files that a program was just writing; put sticks away properly all the same.
+- After such a stick is put in again, every file on it is read once, and a folder that was renamed meanwhile is moved file by file. If one of its files was edited on another computer as well, both versions stay.
+- FAT32 keeps times in steps of two seconds. A large file that is changed twice within that time without changing its length, while it is sent, may be put together from two versions; the next sync sends it again.
 - `ManyRemovals` also comes when nearly all files have other contents on the server: all of five or more, or more than half and at least twenty. `Answer::Remove` takes the server's, `Answer::Restore` sends the ones here over them. Both hold for the versions of the question and no later ones. The other way there is no question: many files changed here at once are sent.
 - On a plain WebDAV server every folder is listed at each sync, and a file that was sent is read back once: such a server does not say what its version is. If a server gives no tags at all, every file is fetched at each sync and an edit made here is not sent (`no-versions`): nobody could tell what it would replace. A server that gives two versions one tag is believed.
 - A copy of a file that lies more than some thousand letters deep is kept, listed and put back in a folder `deep-…` in place of its own. Take such a conflict from `conflicts`, not from the report, to settle it.

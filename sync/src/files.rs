@@ -174,7 +174,7 @@ impl Place {
         match file.try_lock() {
             Err(fs::TryLockError::WouldBlock) => Err(ErrorKind::ResourceBusy.into()),
             // Some network file systems have no locks.
-            Err(fs::TryLockError::Error(_)) | Ok(()) => Ok(Held(file)),
+            Err(fs::TryLockError::Error(_)) | Ok(()) => Ok(Held::new(file)),
         }
     }
 
@@ -406,13 +406,19 @@ impl Place {
     /// lost would read as "removed here".
     pub fn settle_down(&self) -> io::Result<()> {
         // First where files went, then where they came from.
-        for folder in std::mem::take(&mut *self.filled.borrow_mut()) {
-            match sync_folder_entry(&folder) {
+        // What failed is still to be done when this is called again.
+        for folder in self.filled.borrow().iter() {
+            match sync_folder_entry(folder) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
         }
-        if self.changed.replace(false) { sync_folder_entry(&self.folder) } else { Ok(()) }
+        self.filled.borrow_mut().clear();
+        if self.changed.get() {
+            sync_folder_entry(&self.folder)?;
+            self.changed.set(false);
+        }
+        Ok(())
     }
 
     /// A name nothing has: what `recover` could not read may still be there.
@@ -804,7 +810,45 @@ pub(crate) fn replace_own(path: &Path, data: &[u8]) -> io::Result<()> {
 /// An open file with a lock on it. The lock is given back at once and not
 /// only when the file is closed everywhere: a program that is just being
 /// started has it open for a moment too.
-pub(crate) struct Held(pub File);
+pub(crate) struct Held(pub File, Cell<Option<ErrorKind>>);
+
+impl Held {
+    pub fn new(file: File) -> Self {
+        Self(file, Cell::new(None))
+    }
+
+    /// Whether the disk of this file is still there, by writing to it.
+    ///
+    /// A stick that was pulled out can look alive for a long time: a FAT disk
+    /// shows its folders as empty, and an error in writing is told once and
+    /// then never again. So this goes before anything rests on what is, or is
+    /// not, in the folder. After a first failure it is over for this run.
+    pub fn prove(&self) -> io::Result<()> {
+        if let Some(kind) = self.1.get() {
+            return Err(kind.into());
+        }
+        let written = || {
+            let mut first = [0];
+            self.0.read_exact_at(&mut first, 0)?;
+            self.0.write_all_at(&first, 0)?;
+            self.0.sync_all()
+        };
+        self.trust(written())
+    }
+
+    /// Remembers that something could not be made safe on the disk.
+    pub fn trust<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &result {
+            self.1.set(Some(e.kind()));
+        }
+        result
+    }
+}
+
+/// The disk itself fails, or is gone.
+pub(crate) fn is_failing(e: &io::Error) -> bool {
+    [rustix::io::Errno::IO, rustix::io::Errno::NODEV, rustix::io::Errno::NXIO].iter().any(|n| e.raw_os_error() == Some(n.raw_os_error()))
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -837,9 +881,20 @@ pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// What `statfs` calls an exFAT disk.
+const EXFAT: rustix::fs::FsWord = 0x2011_BAB0;
+
 /// Makes renames and removals in a folder last.
 pub(crate) fn sync_folder_entry(folder: &Path) -> io::Result<()> {
-    match File::open(folder)?.sync_all() {
+    let folder = File::open(folder)?;
+    // On exFAT, Linux (seen with 6.12) leaves a renamed file with a wrong
+    // checksum in its folder, and what is told to be safe is not. If the disk
+    // is pulled out then, a repair throws the file away. Only writing out all
+    // of the disk helps.
+    if rustix::fs::fstatfs(&folder).is_ok_and(|disk| disk.f_type == EXFAT) {
+        rustix::fs::syncfs(&folder)?;
+    }
+    match folder.sync_all() {
         // Some network file systems cannot; they have rules of their own.
         Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
         other => other,
@@ -1012,6 +1067,33 @@ mod tests {
         place.keep_version("a.ics", b"theirs").unwrap();
         place.keep_version("a.ics", b"theirs").unwrap();
         assert_eq!(left(&place.replaced).len(), 3);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// An error in writing is told once by the system. Here it stays.
+    #[test]
+    fn what_failed_once_is_not_taken_for_done() {
+        let base = std::env::temp_dir().join(format!("hewn-sync-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("folder")).unwrap();
+        let place = Place::of_files(&base.join("folder"), &base.join("state"), "");
+        place.has_changed();
+        fs::rename(base.join("folder"), base.join("away")).unwrap();
+        assert!(place.settle_down().is_err() && place.settle_down().is_err());
+        fs::rename(base.join("away"), base.join("folder")).unwrap();
+        place.settle_down().unwrap();
+
+        let path = base.join("mark");
+        fs::write(&path, "a mark").unwrap();
+        let open = || Held::new(OpenOptions::new().read(true).write(true).open(&path).unwrap());
+        let held = open();
+        held.prove().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a mark");
+        assert!(held.trust::<()>(Err(rustix::io::Errno::IO.into())).is_err());
+        assert!(held.prove().is_err() && held.prove().is_err());
+        open().prove().unwrap();
+        // One that takes no writing is no proof.
+        assert!(Held::new(File::open(&path).unwrap()).prove().is_err());
         fs::remove_dir_all(&base).unwrap();
     }
 

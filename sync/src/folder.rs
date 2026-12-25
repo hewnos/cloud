@@ -37,7 +37,7 @@ use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
 use crate::filesync;
-use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Ready, Taken, beside, hash, hex, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
+use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Ready, Taken, beside, hash, hex, is_failing, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
 use crate::shape::Shape;
 
 /// The state is saved after this many items, so that a sync cut short does
@@ -693,7 +693,7 @@ pub(crate) fn lock(state: &Path) -> Result<Held> {
     private_folder(parent(state))?;
     let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(beside(state, "lock"))?;
     match lock.try_lock() {
-        Ok(()) => Ok(Held(lock)),
+        Ok(()) => Ok(Held::new(lock)),
         Err(fs::TryLockError::WouldBlock) => Err(Error::AlreadyRunning),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -889,6 +889,10 @@ impl Run<'_> {
         self.mark = Some(self.attach(answer)?);
         self.note(answer);
         let mut files = self.scan()?;
+        // Something known is not here: only if the disk is.
+        if self.state.items.values().any(|known| !files.contains_key(&known.file)) {
+            self.prove()?;
+        }
         let whole = !within(self.state.last_whole_list, WHOLE_LIST);
         let mut listing = self.changes_there(whole)?;
         // Which file and which item on the server belong to which known item
@@ -1956,6 +1960,12 @@ impl Run<'_> {
                 self.just_sent.insert(name.to_owned());
                 self.state.waits.remove(name);
                 self.state.items.insert(name.to_owned(), Known { file: file.clone(), etag: etag.unwrap_or_default(), hash, uid, mine: true, seen: false, decided: None, before, tries, tried: seconds() });
+                // Programs mostly do not wait for the disk. After a power cut an
+                // old version would be here, and that would look like an edit.
+                match File::open(self.place.at(&file)).and_then(|f| f.sync_all()) {
+                    Err(e) if is_failing(&e) => self.disk_problem(file.clone(), e, None)?,
+                    _ => self.place.has_changed(),
+                }
                 self.report.sent.push(file);
                 self.done()
             }
@@ -2095,6 +2105,9 @@ impl Run<'_> {
         if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::ReadOnlyFilesystem) {
             return Err(e.into());
         }
+        if is_failing(&e) {
+            return Err(self.mark.as_ref().map_or(e.kind().into(), |mark| mark.trust::<()>(Err(e)).unwrap_err()).into());
+        }
         self.problem(file, ProblemReason::Disk(e.kind()), left);
         Ok(())
     }
@@ -2108,8 +2121,17 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// See [`Held::prove`].
+    fn prove(&self) -> Result<()> {
+        Ok(self.mark.as_ref().map_or(Ok(()), Held::prove)?)
+    }
+
     fn save(&self) -> Result<()> {
-        self.place.settle_down()?;
+        let settled = self.place.settle_down();
+        if let Some(mark) = &self.mark { mark.trust(settled)? } else { settled? }
+        if self.counted {
+            self.prove()?;
+        }
         self.state.save()
     }
 
