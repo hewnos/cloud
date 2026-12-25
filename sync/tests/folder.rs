@@ -169,7 +169,7 @@ fn one(stream: TcpStream, data: &mut Data) {
     let Some(first) = head.first() else { return };
     let header = |name: &str| head.iter().find_map(|h| h.split_once(": ").filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_owned()));
     let mut body = vec![0; header("content-length").map_or(0, |l| l.parse().unwrap())];
-    reader.read_exact(&mut body).unwrap();
+    if reader.read_exact(&mut body).is_err() { return; }
     let body = String::from_utf8(body).unwrap();
     let mut words = first.split(' ');
     let (method, path) = (words.next().unwrap(), words.next().unwrap());
@@ -1579,6 +1579,8 @@ fn everyone_agrees_in_the_end() {
         }
         for (who, _, text) in &unseen {
             let c = &computers[*who];
+            let holding: Vec<PathBuf> = fs::read_dir(c.folder()).unwrap().map(|e| e.unwrap().path()).filter(|p| fs::read_to_string(p).is_ok_and(|t| t == *text)).collect();
+            if !holding.is_empty() || replaced(c).contains(text) { println!("still here, seed {seed}: {holding:?}, replaced {}", replaced(c).contains(text)); }
             assert!(c.copies().contains(text) || c.removed().contains(text) || on_server(text), "seed {seed}: never sent {text}");
         }
         let sorted = |mut texts: Vec<String>| {
@@ -6110,4 +6112,299 @@ fn a_folder_of_files_is_not_ours() {
     assert!(matches!(stop_syncing(&folder, &state, false), Err(Error::State(_))));
     assert_eq!((fs::read_to_string(folder.join("a.ics")).unwrap(), fs::read_to_string(&state).unwrap()), ("somebody's".into(), text.into()));
     fs::remove_dir_all(&base).unwrap();
+}
+
+// Found by the review before the library goes into Hewn (2026-12-25).
+
+fn stopped_between(a: &Computer, file: &str) -> PathBuf {
+    use sha2::Digest;
+    let hash = json(a)["items"][file]["sha256"].as_str().unwrap().to_owned();
+    let name: String = sha2::Sha256::digest(file).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let hidden = a.file(&format!(".hewn-sync-{hash}-{name}-0.tmp"));
+    fs::rename(a.file(file), &hidden).unwrap();
+    hidden
+}
+
+fn may(folder: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Any file beside the groups, as file managers leave them.
+#[test]
+fn v1_a_stray_file_beside_the_conflicts() {
+    let (data, a, _) = start(3);
+    a.sync();
+    a.write("e0.ics", &event("e0", "mine"));
+    data.lock().unwrap().put("e0.ics", &event("e0", "theirs"));
+    a.sync();
+    let conflict = conflicts(&a.state()).unwrap().remove(0);
+    fs::write(a.base.join("state/calendar.json.conflicts/.directory"), "[Dolphin]").unwrap();
+    println!("conflicts: {:?}", conflicts(&a.state()).map(|c| c.len()));
+    println!("settle: {:?}", settle(&a.folder(), &a.state(), &conflict, Settle::Mine));
+    assert_eq!(conflicts(&a.state()).map(|c| c.len()).unwrap_or(99), 0, "settled, so none is left");
+}
+
+/// A hidden file of a file manager's within a group.
+#[test]
+fn v1_a_hidden_file_is_no_conflict() {
+    let (data, a, _) = start(3);
+    a.sync();
+    a.write("e0.ics", &event("e0", "mine"));
+    data.lock().unwrap().put("e0.ics", &event("e0", "theirs"));
+    data.lock().unwrap().delete("e1.ics");
+    a.sync();
+    let group = conflicts(&a.state()).unwrap()[0].copy.parent().unwrap().to_owned();
+    fs::write(group.join(".directory"), "[Dolphin]").unwrap();
+    let group = removed_files(&a.state()).unwrap()[0].copy.parent().unwrap().to_owned();
+    fs::write(group.join(".directory"), "[Dolphin]").unwrap();
+    let names = |all: Vec<Conflict>| all.into_iter().map(|c| c.file).collect::<Vec<_>>();
+    let removed: Vec<String> = removed_files(&a.state()).unwrap().into_iter().map(|c| c.file).collect();
+    assert_eq!((names(conflicts(&a.state()).unwrap()), removed), (vec!["e0.ics".to_owned()], vec!["e1.ics".to_owned()]));
+}
+
+/// Cut off between moving a file out and the new one in, and then the file
+/// cannot be put back. It is not removed here: its contents are there.
+#[test]
+fn v2_a_file_that_cannot_be_put_back_is_not_removed_there() {
+    let (data, a, _) = start(6);
+    a.sync();
+    a.sync();
+    let hidden = stopped_between(&a, "e1.ics");
+    may(&a.folder(), 0o555);
+    let first = a.sync_with(Answer::None);
+    println!("first: {first:?}");
+    may(&a.folder(), 0o755);
+    println!("hidden still there: {}, on the server: {:?}", hidden.exists(), on_the_server(&data).keys());
+    let second = a.sync_with(Answer::None);
+    println!("second: {second:?}\nhere: {:?}, there: {:?}, replaced: {}", a.files().keys(), on_the_server(&data).keys(), replaced(&a).len());
+    assert_eq!(data.lock().unwrap().items.len(), 6, "removed on the server, and nobody removed it");
+}
+
+/// The same with a program that is really stopped, on a disk that cannot
+/// exchange two files, while a conflict is settled.
+#[test]
+fn v2_settling_is_cut_off_and_the_folder_cannot_be_written() {
+    let (data, a, address) = start(6);
+    a.sync();
+    a.write("e1.ics", &event("e1", "mine"));
+    data.lock().unwrap().put("e1.ics", &event("e1", "theirs"));
+    a.sync();
+    let mut stopped = false;
+    for n in 1..8 {
+        let killed = r3_killed(&a, &address, "mine", "linkat", n, false) || r3_killed(&a, &address, "mine", "link", n, false);
+        println!("{n}: killed {killed}, hidden {:?}, e1 there {}", hidden(&a), a.file("e1.ics").exists());
+        if !a.file("e1.ics").exists() { stopped = true; break; }
+        if !killed { break; }
+    }
+    assert!(stopped, "not reached");
+    may(&a.folder(), 0o555);
+    println!("first: {:?}", a.sync_with(Answer::None));
+    may(&a.folder(), 0o755);
+    println!("there: {:?}", on_the_server(&data).keys());
+    println!("second: {:?}", a.sync_with(Answer::None));
+    assert!(on_the_server(&data).contains_key("e1"), "removed on the server for everybody");
+}
+
+/// "A run that changes nothing writes nothing to the folder."
+#[test]
+fn v3_two_edits_that_are_never_kept() {
+    let (data, a, _) = start(3);
+    a.sync();
+    data.lock().unwrap().swallows = true;
+    for n in 0..2 { a.write(&format!("e{n}.ics"), &event(&format!("e{n}"), "mine")); }
+    a.sync();
+    a.sync();
+    let changed = || fs::metadata(a.folder()).unwrap().modified().unwrap();
+    let before = changed();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let report = a.sync();
+    println!("{report:?}");
+    assert_eq!(changed(), before, "files were made in the folder and removed again");
+}
+
+/// `max_sync`: "most bytes one sync may get".
+#[test]
+fn v4_items_that_are_too_large_count_too() {
+    let data = Shared::default();
+    let big = event("x", &"x".repeat(100_000));
+    for i in 0..60 { data.lock().unwrap().put(&format!("e{i:02}.ics"), &big); }
+    let address = serve(&data);
+    let a = Computer::with(&address, Options { max_item: 50_000, max_sync: 200_000, ..Options::default() });
+    for _ in 0..2 {
+        let before = data.lock().unwrap().requests;
+        let result = a.sync_with(Answer::None);
+        println!("{:?}, {} requests", result.as_ref().map(|r| r.problems.len()), data.lock().unwrap().requests - before);
+    }
+    assert!(data.lock().unwrap().requests < 20);
+}
+
+/// An account carried over: `v5_before` is run with the library of before
+/// (its `src`, this file), `v5_after` with this one, on the same folder.
+fn carried_over(new: bool) -> (Shared, Computer, PathBuf) {
+    let base = PathBuf::from(std::env::var("V5_BASE").expect("V5_BASE: a folder that stays between the two runs"));
+    if new { let _ = fs::remove_dir_all(&base); fs::create_dir_all(base.join("folder")).unwrap(); }
+    let data = Shared::default();
+    let listener = TcpListener::bind("127.0.0.1:18931").unwrap();
+    let served = data.clone();
+    std::thread::spawn(move || for stream in listener.incoming().flatten() { one(stream, &mut served.lock().unwrap()); });
+    let mut a = Computer::new("http://127.0.0.1:18931/");
+    let _ = fs::remove_dir_all(&a.base);
+    a.base = base.clone();
+    (data, a, base.join("server.json"))
+}
+
+#[test]
+#[ignore = "run with the library of before"]
+fn v5_before() {
+    let (data, a, kept) = carried_over(true);
+    for i in 0..20 { data.lock().unwrap().put(&format!("e{i}.ics"), &event(&format!("e{i}"), "first")); }
+    data.lock().unwrap().put("Größe & co.ics", &event("odd", "odd name"));
+    a.sync();
+    // Taken and not kept.
+    data.lock().unwrap().swallows = true;
+    a.write("unseen.ics", &event("unseen", "unseen mine"));
+    a.sync();
+    data.lock().unwrap().swallows = false;
+    a.write("e4.ics", &event("e4", "conflict mine"));
+    { let mut d = data.lock().unwrap(); d.put("e4.ics", &event("e4", "conflict theirs")); d.delete("e2.ics"); d.put("e0.ics", &event("e0", "second")); }
+    a.sync();
+    fs::rename(a.file("e6.ics"), a.file("Lunch.ics")).unwrap();
+    a.write("e1.ics", &event("e1", "edit mine"));
+    // Broken there, so an edit waits.
+    data.lock().unwrap().poison = Some("e3.ics".into());
+    a.write("e3.ics", &event("e3", "waits mine"));
+    a.sync();
+    data.lock().unwrap().poison = None;
+    for i in 9..19 { fs::remove_file(a.file(&format!("e{i}.ics"))).unwrap(); }
+    println!("{:?}", a.sync_with(Answer::None));
+    // Cut off on a disk that cannot exchange: named by the new contents then.
+    use sha2::Digest;
+    let mark: String = sha2::Sha256::digest("e5.ics").iter().take(8).map(|b| format!("{b:02x}")).collect();
+    fs::rename(a.file("e5.ics"), a.file(&format!(".hewn-sync-{}-{mark}-0.tmp", "ab".repeat(32)))).unwrap();
+    a.write(".hewn-sync.part", "half");
+    println!("{:?}\n{:?} {:?} {}", a.status(), a.copies().len(), a.removed().len(), replaced(&a).len());
+    println!("{}", fs::read_to_string(a.state()).unwrap());
+    let d = data.lock().unwrap();
+    fs::write(kept, serde_json::json!({ "items": d.items, "log": d.log, "count": d.count, "status": format!("{:?} {:?} {:?} {:?}", a.status(), a.copies(), a.removed(), replaced(&a)) }).to_string()).unwrap();
+    std::mem::forget(a);
+}
+
+#[test]
+#[ignore = "run after v5_before"]
+fn v5_after() {
+    let (data, a, kept) = carried_over(false);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(kept).unwrap()).unwrap();
+    {
+        let mut d = data.lock().unwrap();
+        d.count = json["count"].as_u64().unwrap();
+        d.items = json["items"].as_object().unwrap().iter().map(|(n, i)| (n.clone(), (i[0].as_u64().unwrap(), i[1].as_str().unwrap().to_owned()))).collect();
+        d.log = json["log"].as_array().unwrap().iter().map(|l| (l[0].as_u64().unwrap(), l[1].as_str().unwrap().to_owned())).collect();
+    }
+    assert_eq!(format!("{:?} {:?} {:?} {:?}", a.status(), a.copies(), a.removed(), replaced(&a)), json["status"].as_str().unwrap());
+    let asked = a.sync_with(Answer::None);
+    println!("{asked:?}");
+    assert_eq!(asked, Err(Error::ManyRemovals { side: SERVER, removed: 10, total: 21 }));
+    println!("{:?}", a.sync_with(Answer::Remove { side: SERVER }));
+    for _ in 0..3 { println!("{:?}", a.sync_with(Answer::None)); }
+    assert_eq!(a.sync(), nothing());
+    let (mine, theirs) = both_sides(&a, &data);
+    assert_eq!(mine, theirs);
+    println!("{} here; copies {:?}", mine.len(), a.copies().len());
+    for text in ["edit mine", "unseen mine", "waits mine", "conflict theirs", "second", "odd name", "UID:e5\r"] { assert!(theirs.iter().any(|t| t.contains(text)), "{text}"); }
+    assert!(a.copies().iter().any(|t| t.contains("conflict mine")) && a.removed().iter().any(|t| t.contains("UID:e2\r")));
+    assert_eq!(hidden(&a), Vec::<String>::new());
+}
+
+/// Lets one call after the other fail, or stops the program there, in a sync
+/// with something of everything to do; then three quiet ones. As `r3_…`, for
+/// calls that are new here, and with all failing from one on.
+fn v6(what: &str, exchange: bool, from_here_on: bool) {
+    let syscall = what.split(':').next().unwrap();
+    let (mut bad, mut hits) = (Vec::new(), 0);
+    for n in 1..2000 {
+        let (data, a, address) = r3_prepare();
+        let mut s = std::process::Command::new("strace");
+        s.args(["-f", "-qq", "-o"]).arg(a.base.join("trace")).args(["-e", &format!("trace={syscall},renameat2")]);
+        if !exchange { s.args(["-e", "inject=renameat2:error=EINVAL"]); }
+        s.args(["-e", &format!("inject={what}:when={n}{}", if from_here_on { "+" } else { "" })]);
+        s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+        s.env("R3_BASE", &a.base).env("R3_ADDRESS", &address).env("R3_DO", "sync");
+        let out = String::from_utf8_lossy(&s.output().unwrap().stdout).into_owned();
+        let trace = String::from_utf8_lossy(&fs::read(a.base.join("trace")).unwrap_or_default()).into_owned();
+        let hit = trace.lines().find(|l| l.contains("INJECTED") && l.contains(&format!("{syscall}("))).unwrap_or_default().replace(a.base.to_str().unwrap(), "");
+        let done = out.lines().find(|l| l.contains("child: ")).unwrap_or("none").to_owned();
+        let killed = what.contains("KILL") && done == "none";
+        if hit.is_empty() && !killed { println!("{what} exchange {exchange}: {n} calls"); break; }
+        hits += 1;
+        let at = format!("{n} {hit} => {}", done.chars().take(200).collect::<String>());
+        let mut last = None;
+        for _ in 0..3 {
+            let r = a.sync_with(Answer::None);
+            if let Err(e) = &r { bad.push(format!("{at}: {e:?}")); }
+            last = r.ok();
+        }
+        let there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+        let has = |all: &[String], t: &str| all.iter().any(|x| x.contains(t));
+        let (copies, removed) = (a.copies(), a.removed());
+        for t in ["edit mine", "new mine", "dinner mine", "wins mine", "SUMMARY:theirs", "new theirs", "conflict theirs", "unseen theirs"] {
+            if !has(&there, t) { bad.push(format!("{at}: not on server: {t}")); }
+        }
+        for t in ["conflict mine", "unseen mine"] {
+            if !has(&copies, t) && !has(&removed, t) && !has(&there, t) { bad.push(format!("{at}: lost: {t}")); }
+        }
+        if !has(&removed, "UID:e2\r") { bad.push(format!("{at}: removed file of e2 not kept")); }
+        if there.len() != 15 { bad.push(format!("{at}: {} items on the server", there.len())); }
+        if copies.len() > 2 { bad.push(format!("{at}: {} copies", copies.len())); }
+        if sorted(a.files().into_values().collect()) != sorted(there) { bad.push(format!("{at}: the sides differ")); }
+        if !hidden(&a).is_empty() { bad.push(format!("{at}: left {:?}", hidden(&a))); }
+        if last != Some(nothing()) { bad.push(format!("{at}: not quiet: {last:?}")); }
+    }
+    println!("{what}: {hits} times");
+    bad.iter().for_each(|b| println!("BAD {what} {b}"));
+    assert!(bad.is_empty());
+}
+
+macro_rules! v6 { ($($name:ident $what:literal $exchange:literal $on:literal)*) => { $(#[test] #[ignore = "takes minutes and needs strace"] fn $name() { v6($what, $exchange, $on); })* } }
+v6! {
+    v6_open_too_many "openat:error=EMFILE" true false
+    v6_open_too_many_on "openat:error=EMFILE" true true
+    v6_open_denied "openat:error=EACCES" false false
+    v6_list "getdents64:error=EIO" true false
+    v6_list_on "getdents64:error=EIO" true true
+    v6_pwrite "pwrite64:error=EIO" true false
+    v6_pwrite_on "pwrite64:error=EROFS" true true
+    v6_fsync_on "fsync:error=EIO" true true
+    v6_fsync_on_no_exchange "fsync:error=EREMOTEIO" false true
+    v6_write_on "write:error=ENOSPC" true true
+    v6_read "read:error=EIO" true false
+    v6_link "linkat:error=EPERM" false false
+    v6_link_on "linkat:error=EPERM" false true
+    v6_rename_busy "rename:error=EBUSY" false false
+    v6_rename2_busy "renameat2:error=EBUSY" true false
+    v6_unlink "unlink:error=EACCES" false false
+    v6_kill_open "openat:signal=KILL" true false
+    v6_kill_advice "fadvise64:signal=KILL" true false
+    v6_kill_link "linkat:signal=KILL" false false
+    v6_kill_write "write:signal=KILL" true false
+    v6_kill_rename "rename:signal=KILL" false false
+    v6_kill_rename2 "renameat2:signal=KILL" true false
+    v6_kill_unlink "unlink:signal=KILL" false false
+    v6_kill_fsync "fsync:signal=KILL" true false
+    v6_kill_send "sendto:signal=KILL" true false
+    v6_kill_receive "recvfrom:signal=KILL" true false
+}
+
+/// As above; what lies under the hidden name cannot be read just now.
+#[test]
+fn v2_a_file_on_its_way_that_cannot_be_read() {
+    let (data, a, _) = start(6);
+    a.sync();
+    a.sync();
+    let hidden = stopped_between(&a, "e1.ics");
+    may(&hidden, 0o000);
+    println!("first: {:?}", a.sync_with(Answer::None));
+    may(&hidden, 0o644);
+    println!("second: {:?}", a.sync_with(Answer::None));
+    assert_eq!(data.lock().unwrap().items.len(), 6, "removed on the server, and nobody removed it");
 }

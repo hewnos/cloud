@@ -14,7 +14,7 @@
 //! mark or none.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -334,7 +334,13 @@ impl Place {
         let Some(rest) = name.strip_prefix(MOVING).and_then(|n| n.strip_suffix(".tmp")) else { return Ok(()) };
         let mut parts = rest.split('-');
         let (expected, its_file) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
-        let Ok(Look::File { hash, .. }) = self.view(&path, 0) else { return Ok(()) };
+        let hash = match self.view(&path, 0) {
+            Ok(Look::File { hash, .. }) => hash,
+            Ok(_) => return Ok(()),
+            // Not as an error of the disk itself: a bad spot in one file must
+            // not end each sync.
+            Err(e) => return Err(e.kind().into()),
+        };
         let file = known.iter().map(|k| k.0).find(|f| name_mark(f) == its_file);
         if let Some(file) = file.filter(|f| matches!(self.look(f), Ok(Look::Missing))) {
             rename_new(&path, &self.folder.join(file))?;
@@ -360,6 +366,19 @@ impl Place {
             self.keep_copy(&path, &file, &hash)?;
         }
         Ok(())
+    }
+
+    /// Which of these files still lie under a hidden name after `recover`: they
+    /// are not in their place, and nobody removed them.
+    pub fn on_their_way<'a>(&self, files: impl Iterator<Item = &'a str>) -> io::Result<Vec<&'a str>> {
+        let mut marks = HashSet::new();
+        for entry in fs::read_dir(&self.folder)? {
+            let name = entry?.file_name();
+            let rest = name.to_str().and_then(|n| n.strip_prefix(MOVING)?.strip_suffix(".tmp"));
+            marks.extend(rest.and_then(|rest| rest.split('-').nth(1)).map(str::to_owned));
+        }
+        // Mostly there is none, and then no name is added up.
+        Ok(if marks.is_empty() { Vec::new() } else { files.filter(|file| marks.contains(&name_mark(file))).collect() })
     }
 
     /// Deletes files that were removed or replaced longer than `age` seconds

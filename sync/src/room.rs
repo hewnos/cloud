@@ -69,7 +69,7 @@ fn clear(state: &Path, disk: Disk, want: u64) -> Result<bool> {
     for (base, replaced) in [(beside(state, "removed"), false), (beside(state, "replaced"), true)] {
         for (name, group) in entries(&base)? {
             let Some(at) = removed_at(&name) else { continue };
-            for (file, copy) in kept_in(&group)? {
+            for (file, copy) in kept_in(&group, true)? {
                 let size = copy.symlink_metadata().map_or(0, |m| m.len());
                 all.push(Kept { at, size, file, copy, replaced, mine: is_mine(&name) });
             }

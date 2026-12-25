@@ -297,10 +297,10 @@ impl Run<'_> {
         let (mut rounds, mut move_rounds) = (0, 0);
         while rounds < ROUNDS {
             self.report.problems.clear();
-            self.report.problems.extend(self.not_right.iter().map(|(path, kind)| Problem { file: path.clone(), reason: ProblemReason::Disk(*kind) }));
             self.undone.clear();
             self.raced.clear();
             let mut here = look_around(&path_of(&self.top), &self.tree, self.client.options().max_items, &self.client.options().cancel)?;
+            self.still_on_their_way(&mut here)?;
             // Something known is not here: only if the disk is.
             if here.keys().filter(|path| self.number(path).is_some()).count() < self.tree.len() {
                 self.prove()?;
@@ -401,6 +401,26 @@ impl Run<'_> {
             } else if all {
                 self.tree.set_note(ASTRAY, Value::Null);
             }
+        }
+        Ok(())
+    }
+
+    /// Files that lie under a hidden name since an earlier run and could not be
+    /// put back: they are not in their place, and nobody removed them.
+    fn still_on_their_way(&mut self, here: &mut Here) -> Result<()> {
+        for (folder, kind) in std::mem::take(&mut self.not_right) {
+            let known: Vec<String> = self.number(&folder).into_iter().flat_map(|n| self.tree.inside(n)).map(|(name, _)| name.to_owned()).filter(|name| !here.contains_key(&join(&folder, name))).collect();
+            let found: Vec<String> = match self.room(&folder) {
+                Ok(room) => room.place.on_their_way(known.iter().map(String::as_str))?.into_iter().map(str::to_owned).collect(),
+                // The folder went, too: then nobody knows.
+                Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+                Err(_) => known,
+            };
+            if found.is_empty() {
+                self.report.problems.push(Problem { file: folder.clone(), reason: ProblemReason::Disk(kind) });
+            }
+            here.extend(found.into_iter().map(|name| (join(&folder, &name), Found::Blocked(Why::Disk(kind)))));
+            self.not_right.push((folder, kind));
         }
         Ok(())
     }

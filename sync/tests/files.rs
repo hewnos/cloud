@@ -3819,6 +3819,40 @@ fn one_folder_that_cannot_be_put_right() {
     assert_eq!(b, "news 2", "nothing else is synced any more: {results:?}");
 }
 
+/// Cut off between moving a file out and the new one in, and then it cannot be
+/// put back, or not even read. Its contents are here: nobody removed it.
+#[test]
+fn a_file_on_its_way_is_not_removed_there() {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+    let hex = |text: &str, n: usize| -> String { sha2::Sha256::digest(text).iter().take(n).map(|b| format!("{b:02x}")).collect() };
+    for unreadable in [false, true] {
+        for around in ["", "a/"] {
+            let (data, a) = start(&[&format!("{around}x"), &format!("{around}y"), "k", "l", "m", "n", "o"]);
+            a.sync();
+            a.sync();
+            let hidden = a.file(&format!("{around}.hewn-sync-{}-{}-0.tmp", hex(&format!("first {around}x"), 32), hex("x", 8)));
+            fs::rename(a.file(&format!("{around}x")), &hidden).unwrap();
+            a.change_note("busy", "true");
+            let (what, mode, back) = if unreadable { (hidden, 0o000, 0o644) } else { (a.file(around), 0o555, 0o755) };
+            let may = |mode| fs::set_permissions(&what, fs::Permissions::from_mode(mode)).unwrap();
+            may(mode);
+            let first = a.sync_with(Answer::None);
+            let second = a.sync_with(Answer::None);
+            may(back);
+            assert!(there(&data, &format!("{around}x")).is_some(), "{unreadable} {around}: {first:?} {second:?}");
+            if let Ok(report) = &second {
+                assert_eq!(report.problems.iter().map(|p| p.file.clone()).collect::<Vec<_>>(), [format!("{around}x")]);
+            }
+            a.sync();
+            a.sync();
+            assert_eq!(a.read(&format!("{around}x")), format!("first {around}x"), "{unreadable} {around}");
+            assert_eq!(a.hidden(), Vec::<String>::new());
+            quiet(&data, &a);
+        }
+    }
+}
+
 /// A conflict's copy stands where the folder for another one has to be: both
 /// have the same contents, and a file became a folder.
 #[test]
