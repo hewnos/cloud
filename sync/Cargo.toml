@@ -27,9 +27,9 @@ url = "2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [features]
-default = ["files"]
 # Folders of files (`sync_files`). Without it the library is for calendars and
-# contacts only, and none of that part is compiled.
+# contacts only, and none of that part is compiled. Not on by default: in a
+# workspace one program that forgets to say no would switch it on for all.
 files = ["dep:unicode-normalization"]
 # Only for tests: names behave as on a FAT disk.
 pretend-fat = ["files"]

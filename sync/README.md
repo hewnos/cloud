@@ -6,7 +6,7 @@ A Rust library that keeps calendars, contacts and folders of files in step with 
 
 **Do not sync a folder on a USB stick or another disk that can be pulled out yet.** Several ways to lose a file on the server when that happens were found and repaired in December 2026. One case is still open: once, after a real FAT32 stick was cut off some seconds after a sync had ended, twelve files on it had the right name and size but older contents, and the next sync sent those to the server. It did not happen again, and it is not known yet whether the stick or this library is at fault.
 
-A program that only wants calendars and contacts leaves the part for files out: `default-features = false`.
+The part for files has to be asked for: `features = ["files"]`. Without it the library is for calendars and contacts, and nothing of that part is compiled.
 
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
@@ -135,6 +135,6 @@ About the folder, for people and for programs that work in it:
 
 ## Tests
 
-`cargo test` needs nothing else. `HEWN_SYNC_SEEDS=400` makes the random test longer. `cargo test --test folder -- --ignored --test-threads=1 r3_`, and `cargo test --test files -- --ignored --test-threads=1` for files, stops a sync at every step and lets every call to the disk fail once; it needs `strace` and takes a while. For the tests against real servers, see `../testbed/`.
+`cargo test --features files` needs nothing else; without the feature the tests for files are left out. `HEWN_SYNC_SEEDS=400` makes the random test longer. `cargo test --features files --test folder -- --ignored --test-threads=1 r3_`, and `cargo test --features files --test files -- --ignored --test-threads=1` for files, stops a sync at every step and lets every call to the disk fail once; it needs `strace` and takes a while. For the tests against real servers, see `../testbed/`.
 
 What no test can show: servers that ignore `If-Match`, and real power cuts.

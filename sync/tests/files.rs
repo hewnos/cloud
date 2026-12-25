@@ -1700,7 +1700,7 @@ fn getting_goes_on_where_it_stopped() {
 }
 
 /// How long many small files take:
-/// `cargo test --release --test files -- --ignored --nocapture how_long`.
+/// `cargo test --release --features files --test files -- --ignored --nocapture how_long`.
 #[test]
 #[ignore = "measures only"]
 fn how_long() {

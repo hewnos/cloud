@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Against the real servers of `../testbed`. Start them with
 //! `testbed/up.sh`, then run
-//! `HEWN_SYNC_TESTBED=1 cargo test --test servers -- --test-threads=1`.
+//! `HEWN_SYNC_TESTBED=1 cargo test --features files --test servers -- --test-threads=1`.
 //! Without the variable these tests do nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
