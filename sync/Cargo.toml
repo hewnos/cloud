@@ -17,7 +17,7 @@ rustls-native-certs = "0.8"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde_json = "1"
 sha2 = "0.10"
-unicode-normalization = "0.1"
+unicode-normalization = { version = "0.1", optional = true }
 # `tls.rs` uses ureq's transport interface, which may change between minor
 # versions: move this on purpose, not by accident.
 ureq = { version = "~3.6", default-features = false }
@@ -27,11 +27,27 @@ url = "2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [features]
+default = ["files"]
+# Folders of files (`sync_files`). Without it the library is for calendars and
+# contacts only, and none of that part is compiled.
+files = ["dep:unicode-normalization"]
 # Only for tests: names behave as on a FAT disk.
-pretend-fat = []
+pretend-fat = ["files"]
 # Only for tests: files have new numbers in each sync, as on a FAT disk that
 # was taken out in between.
-pretend-new-numbers = []
+pretend-new-numbers = ["files"]
+
+[[test]]
+name = "files"
+required-features = ["files"]
+
+[[test]]
+name = "servers"
+required-features = ["files"]
+
+[[test]]
+name = "storage"
+required-features = ["files"]
 
 [lints.rust]
 unsafe_code = "deny"

@@ -6,6 +6,8 @@ A Rust library that keeps calendars, contacts and folders of files in step with 
 
 **Do not sync a folder on a USB stick or another disk that can be pulled out yet.** Several ways to lose a file on the server when that happens were found and repaired in December 2026. One case is still open: once, after a real FAT32 stick was cut off some seconds after a sync had ended, twelve files on it had the right name and size but older contents, and the next sync sent those to the server. It did not happen again, and it is not known yet whether the stick or this library is at fault.
 
+A program that only wants calendars and contacts leaves the part for files out: `default-features = false`.
+
 It has no user interface, writes no log and stores no password. It starts no threads of its own; ureq uses one for each name lookup. Calls block, within time limits, and can be cancelled.
 
 ## What it does

@@ -38,8 +38,9 @@ use rustix::fs::OFlags;
 use crate::address::usable_name;
 use crate::dav::{Changes, Client, Collection, CollectionType, Item};
 use crate::error::{Error, Fingerprint, Result, Side};
+#[cfg(feature = "files")]
 use crate::filesync;
-use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Ready, Taken, beside, hash, hex, is_failing, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
+use crate::files::{Fill, Hash, Held, Look, Mark, Place, Put, Ready, Taken, beside, hash, hex, is_failing, is_state_of_files, parent, private_folder, removed_at, replace_own, seconds, sync_folder_entry, write_mark};
 use crate::shape::Shape;
 
 /// The state is saved after this many items, so that a sync cut short does
@@ -376,11 +377,19 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     result.and(saved).map(|()| run.report)
 }
 
+#[cfg(not(feature = "files"))]
+const NO_FILES: Error = Error::State("it is of a folder of files, which this program does not sync");
+
 /// What is known about a collection from its state file. The server is not
 /// asked, and a sync may be running.
 pub fn status(state: &Path) -> Result<Status> {
-    if filesync::is_state(state) {
-        return filesync::status(state);
+    if is_state_of_files(state) {
+        #[cfg(not(feature = "files"))]
+        return Err(NO_FILES);
+        #[cfg(feature = "files")]
+        {
+            return filesync::status(state);
+        }
     }
     let state = State::load(state, None)?;
     let time = |s: u64| UNIX_EPOCH.checked_add(Duration::from_secs(s)).unwrap_or(UNIX_EPOCH);
@@ -509,9 +518,14 @@ pub fn put_back(folder: &Path, state: &Path, removed: &RemovedFile) -> Result<()
     if !removed_files(state)?.contains(removed) {
         return Err(Error::Disk(ErrorKind::NotFound));
     }
-    if filesync::is_state(state) {
-        filesync::put_beside(folder, state, &removed.file, &removed.copy)?;
-        return drop_copy(&removed.copy, state);
+    if is_state_of_files(state) {
+        #[cfg(not(feature = "files"))]
+        return Err(NO_FILES);
+        #[cfg(feature = "files")]
+        {
+            filesync::put_beside(folder, state, &removed.file, &removed.copy)?;
+            return drop_copy(&removed.copy, state);
+        }
     }
     let place = Place::new(folder, state, 0);
     if !State::load(state, None)?.is_folder(place.mark().as_ref()) {
@@ -532,13 +546,18 @@ pub fn settle(folder: &Path, state: &Path, conflict: &Conflict, how: Settle) -> 
     if !conflicts(state)?.contains(conflict) {
         return Err(Error::Disk(ErrorKind::NotFound));
     }
-    if filesync::is_state(state) {
-        match how {
-            Settle::Theirs => filesync::set_aside(state, conflict)?,
-            Settle::Mine => filesync::put_over(folder, state, conflict)?,
-            Settle::Both => filesync::put_beside(folder, state, &conflict.file, &conflict.copy)?,
+    if is_state_of_files(state) {
+        #[cfg(not(feature = "files"))]
+        return Err(NO_FILES);
+        #[cfg(feature = "files")]
+        {
+            match how {
+                Settle::Theirs => filesync::set_aside(state, conflict)?,
+                Settle::Mine => filesync::put_over(folder, state, conflict)?,
+                Settle::Both => filesync::put_beside(folder, state, &conflict.file, &conflict.copy)?,
+            }
+            return drop_copy(&conflict.copy, state);
         }
-        return drop_copy(&conflict.copy, state);
     }
     let place = Place::new(folder, state, 8 << 20);
     let known = State::load(state, None)?;
@@ -630,8 +649,13 @@ fn file_of(place: &Place, item: &Known, uid: Option<&str>) -> Result<String> {
 pub fn stop_syncing(folder: &Path, state: &Path, keep_files: bool) -> Result<Vec<String>> {
     let _lock = lock(state)?;
     let stopping = beside(state, "stopping");
-    if filesync::is_state(if state.exists() { state } else { &stopping }) {
-        return filesync::stop(folder, state, &stopping, keep_files);
+    if is_state_of_files(if state.exists() { state } else { &stopping }) {
+        #[cfg(not(feature = "files"))]
+        return Err(NO_FILES);
+        #[cfg(feature = "files")]
+        {
+            return filesync::stop(folder, state, &stopping, keep_files);
+        }
     }
     let place = Place::new(folder, state, 0);
     // With a damaged state no file is taken away, and no mark.

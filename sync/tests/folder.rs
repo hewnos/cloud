@@ -6094,3 +6094,20 @@ fn u5_missing_on_a_disk_that_does_not_answer() {
         assert!(!data.lock().unwrap().items.contains_key("e0.ics"));
     }
 }
+
+/// Built without files: a state of such a folder is refused, and nothing in the
+/// folder or beside the state is touched.
+#[cfg(not(feature = "files"))]
+#[test]
+fn a_folder_of_files_is_not_ours() {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("no-files-{}", std::process::id()));
+    let (folder, state) = (base.join("folder"), base.join("state"));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.ics"), "somebody's").unwrap();
+    let text = "{\"is\":0,\"root\":\"x\",\"version\":1,\"what\":\"hewn-sync files\"}\n";
+    fs::write(&state, text).unwrap();
+    assert!(matches!(status(&state), Err(Error::State(_))));
+    assert!(matches!(stop_syncing(&folder, &state, false), Err(Error::State(_))));
+    assert_eq!((fs::read_to_string(folder.join("a.ics")).unwrap(), fs::read_to_string(&state).unwrap()), ("somebody's".into(), text.into()));
+    fs::remove_dir_all(&base).unwrap();
+}

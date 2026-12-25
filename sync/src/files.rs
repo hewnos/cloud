@@ -25,6 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::{Advice, CWD, OFlags, RenameFlags, fadvise, renameat_with};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "files")]
 use crate::names::on_disk;
 
 pub(crate) type Hash = [u8; 32];
@@ -139,7 +140,9 @@ impl Place {
 
     /// Where the disk has a file of this name.
     pub fn at(&self, file: &str) -> PathBuf {
-        self.folder.join(&*on_disk(&self.folder, file))
+        #[cfg(feature = "files")]
+        let file = &*on_disk(&self.folder, file);
+        self.folder.join(file)
     }
 
     pub fn look(&self, file: &str) -> io::Result<Look> {
@@ -912,6 +915,13 @@ pub(crate) fn beside(state: &Path, what: &str) -> PathBuf {
 /// Makes a folder and those above it, for the person only.
 pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Whether a state file is of a folder with files, and not of a collection.
+pub(crate) fn is_state_of_files(state: &Path) -> bool {
+    let mut start = Vec::new();
+    let _ = File::open(state).and_then(|f| f.take(200).read_to_end(&mut start));
+    String::from_utf8_lossy(&start).lines().next().is_some_and(|line| line.contains("\"what\":\"hewn-sync files\""))
 }
 
 /// What `statfs` calls the disks on which an fsync of a folder is known to

@@ -1802,13 +1802,6 @@ impl Write for Counted<'_> {
     }
 }
 
-/// Whether a state file is of a folder with files, and not of a collection.
-pub(crate) fn is_state(state: &Path) -> bool {
-    let mut start = Vec::new();
-    let _ = File::open(state).and_then(|f| f.take(200).read_to_end(&mut start));
-    String::from_utf8_lossy(&start).lines().next().is_some_and(|line| line.contains("\"what\":\"hewn-sync files\""))
-}
-
 pub(crate) fn status(state: &Path) -> Result<Status> {
     let tree = Tree::load(state, None)?;
     let time = |v: &Value| v.as_u64().and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
