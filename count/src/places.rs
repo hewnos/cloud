@@ -43,7 +43,11 @@ impl Places {
     }
 
     pub fn open(file: &Path) -> Result<Places, String> {
-        let list = Reader::open_mmap(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        // SAFETY: nobody changes the list in place. `deploy/hewn-count-places`
+        // puts a new file under the name in one step, and this one stays as it
+        // is until the service starts again.
+        #[allow(unsafe_code)]
+        let list = unsafe { Reader::open_mmap(file) }.map_err(|e| format!("cannot read {}: {e}", file.display()))?;
         Ok(Places { list: Some(list), regions: regions() })
     }
 
@@ -54,18 +58,18 @@ impl Places {
 
     pub fn of(&self, address: &str) -> Place {
         let (Some(list), Ok(ip)) = (&self.list, address.parse::<IpAddr>()) else { return Place::default() };
-        let Ok(found) = list.lookup::<geoip2::City>(ip) else { return Place::default() };
-        let country = found.country.and_then(|c| c.iso_code).filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())).map(str::to_ascii_lowercase).unwrap_or_default();
+        let Ok(Some(found)) = list.lookup(ip).and_then(|found| found.decode::<geoip2::City>()) else { return Place::default() };
+        let country = found.country.iso_code.filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())).map(str::to_ascii_lowercase).unwrap_or_default();
         if country.is_empty() || country == "zz" {
             return Place::default();
         }
-        let english = |names: Option<std::collections::BTreeMap<&str, &str>>| names.and_then(|n| n.get("en").map(|s| clean(s, 100))).unwrap_or_default();
-        let region = found.subdivisions.and_then(|s| s.into_iter().next()).map(|s| match s.iso_code {
+        let english = |names: geoip2::Names| names.english.map(|s| clean(s, 100)).unwrap_or_default();
+        let region = found.subdivisions.into_iter().next().map(|s| match s.iso_code {
             Some(code) if code.len() <= 3 => code.to_owned(),
             _ => self.region(&country, &english(s.names)).to_owned(),
         });
-        let city = english(found.city.and_then(|c| c.names));
-        let position = found.location.and_then(|l| Some((l.latitude?, l.longitude?))).filter(|_| !city.is_empty());
+        let city = english(found.city.names);
+        let position = found.location.latitude.zip(found.location.longitude).filter(|_| !city.is_empty());
         Place {
             country,
             region: region.unwrap_or_default(),

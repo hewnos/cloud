@@ -163,20 +163,30 @@ fn errors_hold_no_secrets() {
 }
 
 fn tls_server(certificate: &rcgen::Certificate, key: &rcgen::KeyPair) -> (String, Seen) {
+    let (address, seen, _) = tls_server_with(certificate, key, rustls::crypto::aws_lc_rs::default_provider().kx_groups);
+    (address, seen)
+}
+
+type Offered = Arc<std::sync::Mutex<Vec<rustls::NamedGroup>>>;
+
+/// With these ways to agree on a key only. Also what was offered, by whoever came.
+fn tls_server_with(certificate: &rcgen::Certificate, key: &rcgen::KeyPair, groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> (String, Seen, Offered) {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     #[derive(Debug)]
-    struct Always(Arc<rustls::sign::CertifiedKey>);
+    struct Always(Arc<rustls::sign::CertifiedKey>, Offered);
     impl rustls::server::ResolvesServerCert for Always {
-        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            *self.1.lock().unwrap() = hello.named_groups().unwrap_or_default().to_vec();
             Some(self.0.clone())
         }
     }
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = rustls::crypto::CryptoProvider { kx_groups: groups, ..rustls::crypto::aws_lc_rs::default_provider() };
+    let offered = Offered::default();
     let key = provider.key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))).unwrap();
     // Not checked to belong together: a thief has no key.
     let both = rustls::sign::CertifiedKey::new(vec![certificate.der().clone()], key);
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap().with_no_client_auth();
-    let config = Arc::new(config.with_cert_resolver(Arc::new(Always(Arc::new(both)))));
+    let config = Arc::new(config.with_cert_resolver(Arc::new(Always(Arc::new(both), offered.clone()))));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("https://{}", listener.local_addr().unwrap());
     let seen = Seen::default();
@@ -187,7 +197,7 @@ fn tls_server(certificate: &rcgen::Certificate, key: &rcgen::KeyPair) -> (String
             answer(tls, &log, &|_| reply("401 Unauthorized", "", ""));
         }
     });
-    (address, seen)
+    (address, seen, offered)
 }
 
 #[test]
@@ -243,4 +253,22 @@ fn a_certificate_nobody_vouches_for() {
     let agreed = Options { trusted_certificates: vec![TrustedCertificate { host: problem.host.clone(), fingerprint: Fingerprint::parse(&shown).unwrap() }], ..options() };
     assert_eq!(client(&address, agreed).collections().unwrap_err(), Error::SignInRefused);
     assert!(seen.lock().unwrap()[0].contains("authorization: basic"));
+}
+
+/// The key of a connection is agreed on in a way that a quantum computer cannot
+/// undo later, together with the usual one. A server that cannot is still
+/// spoken to.
+#[test]
+fn a_key_that_holds_against_quantum_computers() {
+    use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+    let made = rcgen::generate_simple_self_signed(vec!["home.example".to_owned()]).unwrap();
+    let fingerprint = Fingerprint(<sha2::Sha256 as sha2::Digest>::digest(made.cert.der()).into());
+    let agreed = || Options { trusted_certificates: vec![TrustedCertificate { host: "127.0.0.1".into(), fingerprint }], ..options() };
+    for only in [X25519MLKEM768, X25519] {
+        let (address, seen, offered) = tls_server_with(&made.cert, &made.signing_key, vec![only]);
+        // The server speaks: it is only the password that it refuses.
+        assert_eq!(client(&address, agreed()).collections().unwrap_err(), Error::SignInRefused, "{only:?}");
+        assert!(!seen.lock().unwrap().is_empty());
+        assert_eq!(offered.lock().unwrap()[0], rustls::NamedGroup::X25519MLKEM768);
+    }
 }
