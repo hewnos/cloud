@@ -369,8 +369,9 @@ impl Place {
     }
 
     /// Which of these files still lie under a hidden name after `recover`: they
-    /// are not in their place, and nobody removed them.
-    pub fn on_their_way<'a>(&self, files: impl Iterator<Item = &'a str>) -> io::Result<Vec<&'a str>> {
+    /// are not in their place, and nobody removed them. And whether anything
+    /// else lies there.
+    pub fn on_their_way<'a>(&self, files: impl Iterator<Item = &'a str>) -> io::Result<(Vec<&'a str>, bool)> {
         let mut marks = HashSet::new();
         for entry in fs::read_dir(&self.folder)? {
             let name = entry?.file_name();
@@ -378,7 +379,14 @@ impl Place {
             marks.extend(rest.and_then(|rest| rest.split('-').nth(1)).map(str::to_owned));
         }
         // Mostly there is none, and then no name is added up.
-        Ok(if marks.is_empty() { Vec::new() } else { files.filter(|file| marks.contains(&name_mark(file))).collect() })
+        if marks.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let found: Vec<&str> = files.filter(|file| marks.contains(&name_mark(file))).collect();
+        for file in &found {
+            marks.remove(&name_mark(file));
+        }
+        Ok((found, !marks.is_empty()))
     }
 
     /// Deletes files that were removed or replaced longer than `age` seconds

@@ -3973,3 +3973,29 @@ fn a_folder_renamed_to_what_is_left_alone() {
     }
     assert!(bad.is_empty(), "removed on the server while they are here: {bad:?}");
 }
+
+/// Proof of the reading of 69ecf70..c2f4e82: cut off between two places, and
+/// then the person gives the folder around it another name.
+#[test]
+fn w7_the_folder_of_a_file_on_its_way_is_renamed() {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+    let hex = |text: &str, n: usize| -> String { sha2::Sha256::digest(text).iter().take(n).map(|b| format!("{b:02x}")).collect() };
+    let mut bad = Vec::new();
+    for unreadable in [true, false] {
+        let (data, a) = start(&["a/x", "a/y", "a/z", "k", "l", "m", "n", "o"]);
+        a.sync();
+        a.sync();
+        let name = format!(".hewn-sync-{}-{}-0.tmp", hex("first a/x", 32), hex("x", 8));
+        fs::rename(a.file("a/x"), a.file("a").join(&name)).unwrap();
+        a.change_note("busy", "true");
+        if unreadable { fs::set_permissions(a.file("a").join(&name), fs::Permissions::from_mode(0o000)).unwrap(); }
+        fs::rename(a.file("a"), a.file("b")).unwrap();
+        for _ in 0..2 { println!("unreadable {unreadable}: {:?}", a.sync_with(Answer::None)); }
+        if unreadable { fs::set_permissions(a.file("b").join(&name), fs::Permissions::from_mode(0o644)).unwrap(); }
+        for _ in 0..2 { println!("   then {:?}", a.sync_with(Answer::None)); }
+        println!("   there {:?}, replaced {:?}", data.lock().unwrap().all().keys(), replaced_files(&a.state()).unwrap().iter().map(|r| r.file.clone()).collect::<Vec<_>>());
+        if there(&data, "b/x").is_none() { bad.push(format!("unreadable {unreadable}: x is removed on the server")); }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}

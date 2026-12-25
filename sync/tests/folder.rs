@@ -6408,3 +6408,204 @@ fn v2_a_file_on_its_way_that_cannot_be_read() {
     println!("second: {:?}", a.sync_with(Answer::None));
     assert_eq!(data.lock().unwrap().items.len(), 6, "removed on the server, and nobody removed it");
 }
+
+// Proofs of the reading of 69ecf70..c2f4e82 (2026-12-25).
+
+/// A batch larger than `max_sync`: does it ever come to an end?
+#[test]
+fn w1_a_limit_smaller_than_a_batch() {
+    let data = Shared::default();
+    for i in 0..45 { data.lock().unwrap().put(&format!("e{i:02}.ics"), &event(&format!("e{i:02}"), &"x".repeat(10_000))); }
+    let address = serve(&data);
+    let a = Computer::with(&address, Options { max_sync: 200_000, ..Options::default() });
+    for n in 0..8 {
+        let r = a.sync_with(Answer::None);
+        println!("{n}: {:?}, {} files here", r.map(|r| r.received.len()), a.files().len());
+    }
+    assert_eq!(a.files().len(), 45);
+}
+
+/// The file cannot be read under its hidden name, and the person (or a
+/// program) writes the entry anew under another name.
+#[test]
+fn w2_written_anew_under_another_name() {
+    for one_uid in [false, true] {
+        let (data, a, _) = start(6);
+        a.sync();
+        a.sync();
+        data.lock().unwrap().one_uid = one_uid;
+        let hidden_file = stopped_between(&a, "e1.ics");
+        may(&hidden_file, 0o000);
+        println!("missing: {:?}", a.sync_with(Answer::None));
+        a.write("again.ics", &event("e1", "written anew"));
+        println!("anew: {:?}", a.sync_with(Answer::None));
+        may(&hidden_file, 0o644);
+        for _ in 0..3 { println!("then: {:?}", a.sync_with(Answer::None)); }
+        println!("here {:?}\nthere {:?}", a.files().keys(), data.lock().unwrap().items.keys());
+        let n = data.lock().unwrap().items.values().filter(|i| i.1.contains("UID:e1\r")).count();
+        println!("one_uid {one_uid}: {n} with this UID on the server");
+        if !one_uid { assert_eq!(n, 1, "doubled"); }
+    }
+}
+
+/// Stuck in every way, with everything that can happen to the item
+/// meanwhile, on one side or on both; then it can be put back.
+#[test]
+fn w3_stuck_and_what_happens_meanwhile() {
+    let mut bad = Vec::new();
+    for way in ["folder", "file"] {
+        for there in ["", "edit", "delete", "rename", "uid", "nouid", "swap", "omits", "poison", "restore"] {
+            for here in ["", "anew", "others"] {
+                if way == "folder" && !here.is_empty() { continue; }
+                for no_tokens in [false, true] {
+                    let at = format!("{way} there:{there} here:{here} no_tokens:{no_tokens}");
+                    let (data, a, _) = start(9);
+                    data.lock().unwrap().no_tokens = no_tokens;
+                    a.sync();
+                    a.sync();
+                    let hidden_file = stopped_between(&a, "e1.ics");
+                    let (what, mode, back) = if way == "file" { (hidden_file.clone(), 0o000, 0o644) } else { (a.folder(), 0o555, 0o755) };
+                    match here {
+                        "anew" => a.write("e1.ics", &event("e1", "edit mine")),
+                        "others" => { a.write("e2.ics", &event("e2", "edit mine")); fs::remove_file(a.file("e3.ics")).unwrap(); a.write("n.ics", &event("n", "new mine")); }
+                        _ => {}
+                    }
+                    may(&what, mode);
+                    {
+                        let mut d = data.lock().unwrap();
+                        match there {
+                            "edit" => d.put("e1.ics", &event("e1", "theirs")),
+                            "delete" => d.delete("e1.ics"),
+                            "rename" => { let t = d.items["e1.ics"].1.clone(); d.delete("e1.ics"); d.put("other.ics", &t); }
+                            "uid" => d.put("e1.ics", &event("quite-another", "theirs")),
+                            "nouid" => { let t = event("e1", "theirs").replace("UID:e1\r\n", ""); d.put("e1.ics", &t); }
+                            "swap" => { let (x, y) = (d.items["e1.ics"].1.clone(), d.items["e4.ics"].1.clone()); d.put("e1.ics", &y); d.put("e4.ics", &x); }
+                            "omits" => { d.put("e1.ics", &event("e1", "theirs")); d.omits = vec!["e1.ics".into()]; }
+                            "poison" => { d.put("e1.ics", &event("e1", "theirs")); d.poison = Some("e1.ics".into()); }
+                            "restore" => { let t = event("e1", "first"); d.put("e1.ics", &t); }
+                            _ => {}
+                        }
+                    }
+                    for n in 0..3 {
+                        let r = a.sync_with(Answer::None);
+                        match r {
+                            Ok(r) => {
+                                if r.removed_there.iter().any(|f| f == "e1.ics") { bad.push(format!("{at} {n}: removed there {r:?}")); }
+                                if here != "anew" && !r.problems.iter().any(|p| p.file == "e1.ics" && p.reason.code() == "disk") { bad.push(format!("{at} {n}: not told {r:?}")); }
+                            }
+                            Err(e) => bad.push(format!("{at} {n}: {e:?}")),
+                        }
+                    }
+                    { let mut d = data.lock().unwrap(); d.omits.clear(); d.poison = None; }
+                    if what.exists() { may(&what, back); }
+                    let mut last = None;
+                    for _ in 0..4 { last = Some(a.sync_with(Answer::None)); }
+                    if last != Some(Ok(nothing())) { bad.push(format!("{at}: not quiet {last:?}")); }
+                    let on: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+                    if sorted(on.clone()) != sorted(a.files().into_values().collect()) { bad.push(format!("{at}: sides differ {:?} {:?}", a.files().keys(), data.lock().unwrap().items.keys())); }
+                    let has = |t: &str| on.iter().any(|x| x.contains(t));
+                    let mut want = vec![];
+                    if ["edit", "uid", "nouid", "omits", "poison"].contains(&there) { want.push("SUMMARY:theirs"); }
+                    if !here.is_empty() { want.push("edit mine"); }
+                    if here == "others" { want.push("new mine"); }
+                    for t in want { if !has(t) && !a.copies().iter().any(|x| x.contains(t)) { bad.push(format!("{at}: lost {t}")); } }
+                    // With another UID and an edit under the old one there are two items.
+                    let count = 9 - usize::from(there == "delete" && here != "anew") + usize::from(there == "uid" && here == "anew");
+                    if on.len() != count { bad.push(format!("{at}: {} on the server, {count} wanted: {:?}", on.len(), data.lock().unwrap().items.keys())); }
+                    if !hidden(&a).is_empty() { bad.push(format!("{at}: left {:?}", hidden(&a))); }
+                }
+            }
+        }
+    }
+    bad.iter().for_each(|b| println!("BAD {b}"));
+    assert!(bad.is_empty(), "{} bad", bad.len());
+}
+
+/// Two hidden files at once: one stands for a missing file, the other holds
+/// an edit of a file that is in its place and cannot be put to the conflicts.
+#[test]
+fn w4_the_second_trouble_is_told_too() {
+    let (_data, a, _) = start(6);
+    a.sync();
+    a.sync();
+    let first = stopped_between(&a, "e1.ics");
+    let second = stopped_between(&a, "e2.ics");
+    fs::write(&second, event("e2", "an edit nobody has")).unwrap();
+    a.write("e2.ics", &event("e2", "first"));
+    may(&first, 0o000);
+    may(&second, 0o000);
+    let r = a.sync_with(Answer::None).unwrap();
+    println!("{r:?}");
+    assert_eq!(r.problems.len(), 2, "one is not told");
+}
+
+/// The disk has a bad spot in the hidden file, for good.
+#[test]
+fn w5_a_bad_spot_or_a_failing_rename() {
+    let mut bad = Vec::new();
+    for (syscall, error) in [("read", "EIO"), ("openat", "EIO"), ("renameat2", "EBUSY"), ("renameat2", "EIO"), ("renameat2", "EROFS"), ("renameat2", "ENOSPC"), ("statx", "EACCES"), ("statx", "EIO")] {
+        let (data, a, address) = start(6);
+        a.sync();
+        a.sync();
+        let hidden_file = stopped_between(&a, "e1.ics");
+        a.write("e2.ics", &event("e2", "edit mine"));
+        data.lock().unwrap().put("e3.ics", &event("e3", "theirs"));
+        let mut s = std::process::Command::new("strace");
+        s.args(["-f", "-qq", "-o"]).arg(a.base.join("trace")).arg("-P").arg(&hidden_file).args(["-e", &format!("trace={syscall}"), "-e", &format!("inject={syscall}:error={error}")]);
+        s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+        s.env("R3_BASE", &a.base).env("R3_ADDRESS", &address).env("R3_DO", "sync");
+        for n in 0..2 {
+            let out = String::from_utf8_lossy(&s.output().unwrap().stdout).into_owned();
+            let hits = String::from_utf8_lossy(&fs::read(a.base.join("trace")).unwrap()).matches("INJECTED").count();
+            println!("{syscall} {error} {n}: {hits} hits, {}", out.lines().find(|l| l.contains("child: ")).unwrap_or("none"));
+            if error != "EROFS" && error != "ENOSPC" && (syscall, error) != ("renameat2", "EIO") && !out.contains("child: Ok") { bad.push(format!("{syscall} {error}: one file stops all")); }
+            // A full or read-only disk ends the run.
+            if ["EROFS", "ENOSPC"].contains(&error) && !out.contains("child: Err") { bad.push(format!("{syscall} {error}: goes on")); }
+            if hits == 0 { bad.push(format!("{syscall} {error}: not hit")); }
+        }
+        if data.lock().unwrap().items.len() != 6 { bad.push(format!("{syscall} {error}: removed there")); }
+        println!("   the edit there: {}, theirs here: {}, e1 here: {}", on_the_server(&data).values().any(|t| t.contains("edit mine")), a.files().values().any(|t| t.contains("theirs")), a.file("e1.ics").exists());
+        a.sync(); a.sync();
+        if a.sync() != nothing() || !a.file("e1.ics").exists() || !hidden(&a).is_empty() { bad.push(format!("{syscall} {error}: not right in the end")); }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// `v6`, beginning with a hidden file that cannot be put right.
+#[test]
+#[ignore = "takes minutes and needs strace"]
+fn w6_stopped_while_one_is_stuck() {
+    let mut bad = Vec::new();
+    for (what, exchange) in [("renameat2:signal=KILL", true), ("rename:signal=KILL", false), ("linkat:signal=KILL", false), ("unlink:signal=KILL", false), ("fsync:signal=KILL", true), ("sendto:signal=KILL", true)] {
+        let mut hits = 0;
+        for n in 1..400 {
+            let (data, a, address) = r3_prepare();
+            let hidden_file = stopped_between(&a, "e8.ics");
+            may(&hidden_file, 0o000);
+            let syscall = what.split(':').next().unwrap();
+            let mut s = std::process::Command::new("strace");
+            s.args(["-f", "-qq", "-o", "/dev/null", "-e", &format!("trace={syscall},renameat2")]);
+            if !exchange { s.args(["-e", "inject=renameat2:error=EINVAL"]); }
+            s.args(["-e", &format!("inject={what}:when={n}")]);
+            s.arg(std::env::current_exe().unwrap()).args(["--exact", "r3_child", "--nocapture"]);
+            s.env("R3_BASE", &a.base).env("R3_ADDRESS", &address).env("R3_DO", "sync");
+            let killed = !String::from_utf8_lossy(&s.output().unwrap().stdout).contains("child: ");
+            if !killed { break; }
+            hits += 1;
+            let at = format!("{what} {n}");
+            for _ in 0..2 { if let Err(e) = a.sync_with(Answer::None) { bad.push(format!("{at}: {e:?}")); } }
+            if !data.lock().unwrap().items.contains_key("e8.ics") { bad.push(format!("{at}: e8 removed there")); }
+            may(&hidden_file, 0o644);
+            let mut last = None;
+            for _ in 0..3 { last = a.sync_with(Answer::None).ok(); }
+            let there: Vec<String> = data.lock().unwrap().items.values().map(|i| i.1.clone()).collect();
+            if there.len() != 15 { bad.push(format!("{at}: {} items", there.len())); }
+            for t in ["edit mine", "new mine", "dinner mine", "wins mine", "SUMMARY:theirs", "new theirs", "conflict theirs", "unseen theirs"] { if !there.iter().any(|x| x.contains(t)) { bad.push(format!("{at}: lost {t}")); } }
+            for t in ["conflict mine", "unseen mine"] { if !a.copies().iter().chain(&a.removed()).chain(&there).any(|x| x.contains(t)) { bad.push(format!("{at}: lost {t}")); } }
+            if sorted(a.files().into_values().collect()) != sorted(there) || last != Some(nothing()) || !hidden(&a).is_empty() { bad.push(format!("{at}: not at rest {last:?} {:?}", hidden(&a))); }
+        }
+        println!("{what}: {hits} kills");
+    }
+    bad.iter().for_each(|b| println!("BAD {b}"));
+    assert!(bad.is_empty());
+}

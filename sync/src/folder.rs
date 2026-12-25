@@ -353,7 +353,7 @@ pub fn sync_folder(client: &Client, collection: &Collection, folder: &Path, stat
     state.look_at_clock(seconds());
     place.forget_old(KEEP_REMOVED, state.clock.0);
     let files = Names::of(state.items.values().map(|k| k.file.as_str()));
-    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new(), not_right: None };
+    let mut run = Run { client, collection, place, state, files, report: Report::default(), left: BTreeSet::new(), unsaved: 0, unknown: Unknown::default(), ready: HashMap::new(), mark: None, at_hand: HashMap::new(), theirs: HashMap::new(), unreadable: HashSet::new(), received: 0, counted: false, unread: false, not_asked: HashSet::new(), pending: HashSet::new(), unsure: HashSet::new(), no_room: false, trouble: None, edited: Vec::new(), just_sent: HashSet::new(), not_right: None, on_their_way: HashSet::new() };
     let result = run.go(answer);
     let now = seconds();
     run.state.problems = run.report.problems.iter().take(MAX_PROBLEMS).map(|p| StoredProblem { file: p.file.clone(), code: p.reason.code().to_owned() }).collect();
@@ -931,6 +931,8 @@ struct Run<'a> {
     just_sent: HashSet<String>,
     /// Why a file that an earlier run left between two places is still there.
     not_right: Option<ErrorKind>,
+    /// Files that lie under a hidden name; see `scan`.
+    on_their_way: HashSet<String>,
 }
 
 impl Run<'_> {
@@ -1270,11 +1272,13 @@ impl Run<'_> {
             self.problem(name, ProblemReason::UnusableName, None);
         }
         let missing = self.state.items.values().map(|k| k.file.as_str()).filter(|file| !files.contains_key(*file));
-        let on_their_way: Vec<String> = self.place.on_their_way(missing)?.into_iter().map(str::to_owned).collect();
-        if on_their_way.is_empty() && let Some(kind) = self.not_right {
+        let (on_their_way, others) = self.place.on_their_way(missing)?;
+        let on_their_way: Vec<String> = on_their_way.into_iter().map(str::to_owned).collect();
+        if (others || on_their_way.is_empty()) && let Some(kind) = self.not_right {
             self.problem(String::new(), ProblemReason::Disk(kind), None);
         }
         for file in on_their_way {
+            self.on_their_way.insert(file.clone());
             files.insert(file, Err(ProblemReason::Disk(self.not_right.unwrap_or(ErrorKind::ResourceBusy))));
         }
         self.still_here()?;
@@ -1295,8 +1299,11 @@ impl Run<'_> {
         // now. A file with just their contents is theirs, moved over another.
         let holds = |known: &Known| matches!(files.get(&known.file), Some(Ok(content)) if content.hash == known.hash);
         let moved: HashSet<Hash> = self.state.items.values().filter(|known| known.uid.is_none() && !holds(known)).map(|known| known.hash).collect();
+        // One that is on its way, and was written anew under another name.
+        let anew: HashSet<&str> = files.iter().filter(|(file, _)| !self.files.has(file)).filter_map(|(_, c)| c.as_ref().ok()?.uid()).collect();
         let at_home = |known: &Known| match files.get(&known.file) {
             None => false,
+            Some(Err(_)) if self.on_their_way.contains(&known.file) => known.uid.as_deref().is_none_or(|uid| !anew.contains(uid)),
             Some(Err(_)) => true,
             Some(Ok(content)) => holds(known) || !content.whole || content.uids.len() > 1 || content.uid() == known.uid.as_deref() && !(content.uid().is_none() && moved.contains(&content.hash)),
         };
@@ -1316,7 +1323,7 @@ impl Run<'_> {
         for ((_, known), file) in away.iter().zip(&found) {
             if let Some(file) = file {
                 names.add(file);
-            } else if !files.contains_key(&known.file) {
+            } else if !files.contains_key(&known.file) || self.on_their_way.contains(&known.file) {
                 names.add(&known.file);
             }
         }
@@ -1324,7 +1331,7 @@ impl Run<'_> {
         for ((name, known), file) in away.iter().zip(found) {
             let file = match file {
                 Some(file) => file.clone(),
-                None if !files.contains_key(&known.file) => continue,
+                None if !files.contains_key(&known.file) || self.on_their_way.contains(&known.file) => continue,
                 // Gone, and its name is another item's. This is where it
                 // goes if it comes back.
                 None => self.marked_name(name),
@@ -1786,11 +1793,6 @@ impl Run<'_> {
     fn take(&mut self, names: &[String], mut items: Vec<Item>) -> Result<()> {
         // One given out twice counts once, or the contents written ahead
         // are not those the state is told of.
-        // All that came counts, also what is not kept.
-        self.received += items.iter().map(|i| i.data.len() as u64).sum::<u64>();
-        if self.received > self.client.options().max_sync {
-            return Err(Error::TooLarge);
-        }
         let mut seen = HashSet::new();
         items.retain(|i| seen.insert(i.name.clone()));
         self.write_ahead(&items)?;
@@ -1842,6 +1844,12 @@ impl Run<'_> {
 
     /// Puts the server's version into the folder.
     fn keep(&mut self, item: Item) -> Result<()> {
+        // All that came counts, also what is not kept. One by one: what is
+        // kept before the limit need not come again, so the next run gets on.
+        self.received += item.data.len() as u64;
+        if self.received > self.client.options().max_sync {
+            return Err(Error::TooLarge);
+        }
         let shape = Shape::of(&item.data, self.block());
         let new = hash(&item.data);
         // Sent from here, and this computer never learned that it arrived.

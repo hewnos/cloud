@@ -189,16 +189,20 @@ fn recover(top: &OwnedFd, state: &Path, tree: &Tree, path: &str, cancel: &Cancel
     }
     let Ok(entries) = fs::read_dir(&room.place.folder) else { return Ok(false) };
     let mut folders = Vec::new();
-    let mut any = false;
+    let (mut any, mut moving) = (false, false);
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
         any |= name.starts_with(".hewn-sync") && name != ".hewn-sync";
+        moving |= name.starts_with(".hewn-sync-");
         // Also in one whose name cannot be on the server.
         if !passing(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             folders.push(name);
         }
     }
-    if any {
+    if moving && number.is_none() {
+        // A folder with another name since: when that is known, its files are.
+        trouble.push((path.to_owned(), ErrorKind::ResourceBusy));
+    } else if any {
         let known: Vec<(&str, Hash, bool)> = number.into_iter().flat_map(|n| tree.inside(n)).filter_map(|(name, n)| if let What::File { hash, seen, .. } = tree.get(n)?.what { Some((name, hash, seen)) } else { None }).collect();
         let partial: Vec<String> = tree.note("partial").as_array().into_iter().flatten().filter_map(|p| p["part"].as_str().map(str::to_owned)).collect();
         // One that cannot be put right does not stop the sync, now and each
@@ -410,13 +414,16 @@ impl Run<'_> {
     fn still_on_their_way(&mut self, here: &mut Here) -> Result<()> {
         for (folder, kind) in std::mem::take(&mut self.not_right) {
             let known: Vec<String> = self.number(&folder).into_iter().flat_map(|n| self.tree.inside(n)).map(|(name, _)| name.to_owned()).filter(|name| !here.contains_key(&join(&folder, name))).collect();
-            let found: Vec<String> = match self.room(&folder) {
-                Ok(room) => room.place.on_their_way(known.iter().map(String::as_str))?.into_iter().map(str::to_owned).collect(),
+            let (found, others): (Vec<String>, bool) = match self.room(&folder) {
+                Ok(room) => {
+                    let (found, others) = room.place.on_their_way(known.iter().map(String::as_str))?;
+                    (found.into_iter().map(str::to_owned).collect(), others)
+                }
                 // The folder went, too: then nobody knows.
-                Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-                Err(_) => known,
+                Err(e) if e.kind() == ErrorKind::NotFound => (Vec::new(), false),
+                Err(_) => (known, false),
             };
-            if found.is_empty() {
+            if others || found.is_empty() {
                 self.report.problems.push(Problem { file: folder.clone(), reason: ProblemReason::Disk(kind) });
             }
             here.extend(found.into_iter().map(|name| (join(&folder, &name), Found::Blocked(Why::Disk(kind)))));
